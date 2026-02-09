@@ -488,6 +488,15 @@ class App(ctk.CTk):
         self.sort_state: dict[str, bool] = {}
         self._save_settings_job = None
         self.is_running = False
+        self.status_mode = "message"
+        self.last_phase = None
+        self.last_total = 0
+        self.count_lock = threading.Lock()
+        self.total_count = 0
+        self.phase1_tested = 0
+        self.phase1_alive = 0
+        self.phase2_tested = 0
+        self.phase2_healthy = 0
 
         settings = self._load_settings()
         self.ping_timeout = int(settings.get("ping_timeout", 5))
@@ -496,14 +505,19 @@ class App(ctk.CTk):
         self.test_url = settings.get("test_url", PING_URL)
 
         self.output_mode = ctk.StringVar(value="Plain List")
+        self.input_mode = ctk.StringVar(value="Subscription URL")
         self.advanced_var = ctk.BooleanVar(value=bool(settings.get("advanced_mode", False)))
         self.min_speed_var = ctk.DoubleVar(value=float(settings.get("min_speed", 2.0)))
         self.phase2_threads_var = ctk.IntVar(value=int(settings.get("phase2_threads", 1)))
+        self.paste_placeholder = "Paste vmess://, vless://, trojan://, ss:// (one per line)"
+        self.paste_is_placeholder = False
 
         self._build_ui()
+        self._set_paste_placeholder()
         self._update_min_speed_label()
         self._update_phase2_label()
         self._apply_advanced_mode(initial=True)
+        self._apply_input_mode(initial=True)
         self.on_output_mode_change()
         self.set_status("Ready")
         self._show_output_placeholder()
@@ -513,10 +527,18 @@ class App(ctk.CTk):
         top_frame = ctk.CTkFrame(self)
         top_frame.pack(fill="x", padx=16, pady=(12, 6))
 
-        url_label = ctk.CTkLabel(top_frame, text="Subscription URL")
-        url_label.grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        self.input_mode_toggle = ctk.CTkSegmentedButton(
+            top_frame,
+            values=["Subscription URL", "Paste Configs"],
+            variable=self.input_mode,
+            command=self.on_input_mode_change,
+        )
+        self.input_mode_toggle.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=6)
+
+        self.url_label = ctk.CTkLabel(top_frame, text="Subscription URL")
+        self.url_label.grid(row=1, column=0, sticky="w", padx=8, pady=6)
         self.url_entry = ctk.CTkEntry(top_frame, width=600)
-        self.url_entry.grid(row=0, column=1, sticky="we", padx=8, pady=6)
+        self.url_entry.grid(row=1, column=1, sticky="we", padx=8, pady=6)
 
         self.start_button = ctk.CTkButton(top_frame, text="Start Test", command=self.start_tests)
         self.start_button.grid(row=0, column=2, padx=6, pady=6)
@@ -544,6 +566,36 @@ class App(ctk.CTk):
         self.about_button.grid(row=0, column=6, padx=6, pady=6)
 
         top_frame.columnconfigure(1, weight=1)
+
+        self.paste_frame = ctk.CTkFrame(top_frame)
+        self.paste_label = ctk.CTkLabel(
+            self.paste_frame, text="Paste Configs (one per line)"
+        )
+        self.paste_label.pack(anchor="w", padx=8, pady=(6, 2))
+        self.paste_text = ctk.CTkTextbox(self.paste_frame, height=130)
+        self.paste_text.pack(fill="x", padx=8, pady=(0, 6))
+        self.paste_text.bind("<FocusIn>", self._on_paste_focus_in)
+        self.paste_text.bind("<FocusOut>", self._on_paste_focus_out)
+        self.paste_text.bind("<Key>", self._on_paste_key)
+        paste_buttons = ctk.CTkFrame(self.paste_frame)
+        paste_buttons.pack(fill="x", padx=8, pady=(0, 6))
+        self.paste_clipboard_button = ctk.CTkButton(
+            paste_buttons,
+            text="Paste from Clipboard",
+            command=self.paste_from_clipboard,
+            width=170,
+        )
+        self.paste_clipboard_button.pack(side="left", padx=4)
+        self.load_paste_button = ctk.CTkButton(
+            paste_buttons, text="Load from File", command=self.load_paste_file, width=140
+        )
+        self.load_paste_button.pack(side="left", padx=4)
+        self.clear_paste_button = ctk.CTkButton(
+            paste_buttons, text="Clear", command=self.clear_paste_text, width=90
+        )
+        self.clear_paste_button.pack(side="left", padx=4)
+
+        self.paste_frame.grid(row=1, column=0, columnspan=2, sticky="we", padx=8, pady=6)
 
         self.advanced_frame = ctk.CTkFrame(self)
         self.advanced_frame.pack(fill="x", padx=16, pady=(0, 6))
@@ -702,6 +754,95 @@ class App(ctk.CTk):
         if not initial:
             self._schedule_settings_save()
 
+    def on_input_mode_change(self, _value=None):
+        self._apply_input_mode()
+
+    def _apply_input_mode(self, initial: bool = False):
+        mode = self.input_mode.get()
+        if mode == "Paste Configs":
+            self.url_label.grid_remove()
+            self.url_entry.grid_remove()
+            if not self.paste_frame.winfo_manager():
+                self.paste_frame.grid()
+            self._set_paste_placeholder(only_if_empty=True)
+        else:
+            self.url_label.grid()
+            self.url_entry.grid()
+            if self.paste_frame.winfo_manager():
+                self.paste_frame.grid_remove()
+        if not initial:
+            self.set_status("Ready")
+
+    def load_paste_file(self):
+        file_path = filedialog.askopenfilename(
+            title="Load Configs",
+            filetypes=[("Text Files", "*.txt"), ("All Files", "*.*")],
+        )
+        if not file_path:
+            return
+        try:
+            with open(file_path, "r", encoding="utf-8") as handle:
+                content = handle.read()
+        except OSError as exc:
+            messagebox.showerror("Error", f"Failed to read file: {exc}")
+            return
+        self._replace_paste_text(content)
+
+    def clear_paste_text(self):
+        self.paste_text.delete("1.0", "end")
+        self._set_paste_placeholder()
+
+    def paste_from_clipboard(self):
+        try:
+            content = self.clipboard_get()
+        except Exception:
+            messagebox.showerror("Error", "Clipboard is empty.")
+            return
+        if not content.strip():
+            messagebox.showerror("Error", "Clipboard is empty.")
+            return
+        if self.paste_is_placeholder:
+            self._replace_paste_text(content)
+            return
+        existing = self.paste_text.get("1.0", "end").strip()
+        if existing:
+            content = f"{existing}\n{content.strip()}"
+        self._replace_paste_text(content)
+
+    def _replace_paste_text(self, content: str):
+        self.paste_text.delete("1.0", "end")
+        self.paste_text.insert("end", content)
+        self.paste_is_placeholder = False
+
+    def _set_paste_placeholder(self, only_if_empty: bool = False):
+        if only_if_empty:
+            current = self.paste_text.get("1.0", "end").strip()
+            if current:
+                return
+        self.paste_text.delete("1.0", "end")
+        self.paste_text.insert("end", self.paste_placeholder)
+        self.paste_is_placeholder = True
+
+    def _clear_paste_placeholder(self):
+        if self.paste_is_placeholder:
+            self.paste_text.delete("1.0", "end")
+            self.paste_is_placeholder = False
+
+    def _on_paste_focus_in(self, _event=None):
+        self._clear_paste_placeholder()
+
+    def _on_paste_focus_out(self, _event=None):
+        if not self.paste_text.get("1.0", "end").strip():
+            self._set_paste_placeholder()
+
+    def _on_paste_key(self, _event=None):
+        self._clear_paste_placeholder()
+
+    def _get_paste_input(self) -> str:
+        if self.paste_is_placeholder:
+            return ""
+        return self.paste_text.get("1.0", "end").strip()
+
     def on_output_mode_change(self, _value=None):
         if self.output_mode.get() == "Plain List":
             help_text = "Plain List: Copy/paste into your client"
@@ -728,13 +869,101 @@ class App(ctk.CTk):
         self.copy_button.configure(state=state)
         self.save_button.configure(state=state)
 
+    def _normalize_paste_text(self, text: str) -> str:
+        raw = (text or "").strip()
+        if not raw:
+            raise ValueError("Please paste one or more config links.")
+        try:
+            decoded = _b64_decode(raw).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            return raw
+        if any(proto in decoded for proto in ("vmess://", "vless://", "trojan://", "ss://")):
+            return decoded
+        return raw
+
+    def _dedupe_text_lines(self, text: str) -> str:
+        seen = set()
+        lines = []
+        for line in text.splitlines():
+            item = line.strip()
+            if not item or item in seen:
+                continue
+            seen.add(item)
+            lines.append(item)
+        return "\n".join(lines)
+
+    def _reset_counters(self):
+        with self.count_lock:
+            self.total_count = 0
+            self.phase1_tested = 0
+            self.phase1_alive = 0
+            self.phase2_tested = 0
+            self.phase2_healthy = 0
+            self.last_phase = None
+            self.last_total = 0
+
+    def _set_total_count(self, total: int):
+        with self.count_lock:
+            self.total_count = int(total)
+        self.update_status_counts()
+
+    def _increment_counter(self, name: str, delta: int = 1):
+        with self.count_lock:
+            current = getattr(self, name, 0)
+            setattr(self, name, current + delta)
+        self.update_status_counts()
+
+    def _get_counts_snapshot(self) -> dict:
+        with self.count_lock:
+            return {
+                "total_count": self.total_count,
+                "phase1_tested": self.phase1_tested,
+                "phase1_alive": self.phase1_alive,
+                "phase2_tested": self.phase2_tested,
+                "phase2_healthy": self.phase2_healthy,
+                "last_phase": self.last_phase,
+                "last_total": self.last_total,
+            }
+
     def set_status(self, text: str):
         if threading.current_thread() is threading.main_thread():
             self._set_status_ui(text)
         else:
             self.ui_queue.put(("set_status", text))
 
+    def show_success_summary(self, total: int, healthy: int):
+        message = f"Finished: from {total} configs, {healthy} healthy."
+        if threading.current_thread() is threading.main_thread():
+            messagebox.showinfo("Finished", message)
+        else:
+            self.ui_queue.put(("success_summary", message))
+
     def _set_status_ui(self, text: str):
+        self.status_mode = "message"
+        self.status_label.configure(text=text)
+
+    def update_status_counts(self):
+        if threading.current_thread() is threading.main_thread():
+            self._refresh_status_label()
+        else:
+            self.ui_queue.put(("refresh_status", None))
+
+    def _refresh_status_label(self):
+        if self.status_mode != "phase" or not self.is_running or self.stop_event.is_set():
+            return
+        counts = self._get_counts_snapshot()
+        if counts["last_phase"] == "phase1":
+            total = counts["last_total"]
+            tested = counts["phase1_tested"]
+            alive = counts["phase1_alive"]
+            text = f"Phase 1: Checking connectivity ({tested}/{total}) | Alive: {alive}"
+        elif counts["last_phase"] == "phase2":
+            total = counts["last_total"]
+            tested = counts["phase2_tested"]
+            healthy = counts["phase2_healthy"]
+            text = f"Phase 2: Testing speed ({tested}/{total}) | Healthy: {healthy}"
+        else:
+            return
         self.status_label.configure(text=text)
 
     def set_running_state(self, is_running: bool):
@@ -751,12 +980,22 @@ class App(ctk.CTk):
             self.advanced_switch.configure(state="disabled")
             self.url_entry.configure(state="disabled")
             self.settings_button.configure(state="disabled")
+            self.input_mode_toggle.configure(state="disabled")
+            self.paste_text.configure(state="disabled")
+            self.load_paste_button.configure(state="disabled")
+            self.clear_paste_button.configure(state="disabled")
+            self.paste_clipboard_button.configure(state="disabled")
         else:
             self.start_button.configure(state="normal")
             self.stop_button.configure(state="disabled")
             self.advanced_switch.configure(state="normal")
             self.url_entry.configure(state="normal")
             self.settings_button.configure(state="normal")
+            self.input_mode_toggle.configure(state="normal")
+            self.paste_text.configure(state="normal")
+            self.load_paste_button.configure(state="normal")
+            self.clear_paste_button.configure(state="normal")
+            self.paste_clipboard_button.configure(state="normal")
 
     def update_progress(self, phase: str, done: int, total: int):
         self.ui_queue.put(
@@ -775,15 +1014,16 @@ class App(ctk.CTk):
         ratio = 0.0 if total <= 0 else min(done / max(total, 1), 1.0)
         if phase == "phase1":
             progress = ratio * 0.6
-            status = f"Phase 1: Checking connectivity ({done}/{total})"
         elif phase == "phase2":
             progress = 0.6 + ratio * 0.4
-            status = f"Phase 2: Testing speed ({done}/{total})"
         else:
             progress = ratio
-            status = f"{done}/{total}"
         self.progress.set(progress)
-        self._set_status_ui(status)
+        with self.count_lock:
+            self.last_phase = phase
+            self.last_total = total
+        self.status_mode = "phase"
+        self._refresh_status_label()
 
     def add_result_row(self, config: dict) -> str:
         return self.tree.insert(
@@ -1054,6 +1294,10 @@ class App(ctk.CTk):
                     self._set_status_ui(payload)
                 elif action == "set_running_state":
                     self._set_running_state_ui(payload)
+                elif action == "refresh_status":
+                    self._refresh_status_label()
+                elif action == "success_summary":
+                    messagebox.showinfo("Finished", payload)
                 elif action == "error":
                     messagebox.showerror("Error", payload)
         except queue.Empty:
@@ -1114,17 +1358,25 @@ class App(ctk.CTk):
             messagebox.showerror("Error", "xray.exe not found in the app folder.")
             return
 
-        url = self.url_entry.get().strip()
-        if not url:
-            messagebox.showerror("Error", "Please enter a subscription URL.")
-            return
-
         min_speed = float(self.min_speed_var.get())
         if min_speed <= 0:
             messagebox.showerror("Error", "Minimum speed must be positive.")
             return
 
+        mode = self.input_mode.get()
+        if mode == "Paste Configs":
+            source = self._get_paste_input()
+            if not source:
+                messagebox.showerror("Error", "Please paste at least one config link.")
+                return
+        else:
+            source = self.url_entry.get().strip()
+            if not source:
+                messagebox.showerror("Error", "Please enter a subscription URL.")
+                return
+
         self.stop_event.clear()
+        self._reset_counters()
         self.set_running_state(True)
         self._terminate_active_processes()
         self.progress.set(0)
@@ -1134,7 +1386,7 @@ class App(ctk.CTk):
         self._show_output_placeholder()
 
         self.worker_thread = threading.Thread(
-            target=self.run_pipeline, args=(url, min_speed), daemon=True
+            target=self.run_pipeline, args=(source, min_speed, mode), daemon=True
         )
         self.worker_thread.start()
 
@@ -1144,25 +1396,36 @@ class App(ctk.CTk):
         self.set_status("Stopping...")
         self._terminate_active_processes()
 
-    def run_pipeline(self, url: str, min_speed: float):
-        self.set_status("Downloading subscription...")
-        try:
-            response = requests.get(url, timeout=10)
-            response.raise_for_status()
-        except Exception as exc:
-            self.ui_queue.put(("error", f"Failed to download subscription: {exc}"))
-            self.set_status("Ready")
-            self._finish()
-            return
+    def run_pipeline(self, source: str, min_speed: float, mode: str):
+        if mode == "Paste Configs":
+            self.set_status("Reading pasted configs...")
+            try:
+                decoded = self._normalize_paste_text(source)
+            except ValueError as exc:
+                self.ui_queue.put(("error", str(exc)))
+                self.set_status("Ready")
+                self._finish()
+                return
+        else:
+            self.set_status("Downloading subscription...")
+            try:
+                response = requests.get(source, timeout=10)
+                response.raise_for_status()
+            except Exception as exc:
+                self.ui_queue.put(("error", f"Failed to download subscription: {exc}"))
+                self.set_status("Ready")
+                self._finish()
+                return
 
-        try:
-            decoded = decode_subscription(response.text)
-        except ValueError as exc:
-            self.ui_queue.put(("error", str(exc)))
-            self.set_status("Ready")
-            self._finish()
-            return
+            try:
+                decoded = decode_subscription(response.text)
+            except ValueError as exc:
+                self.ui_queue.put(("error", str(exc)))
+                self.set_status("Ready")
+                self._finish()
+                return
 
+        decoded = self._dedupe_text_lines(decoded)
         configs = parse_subscription(decoded)
         if not configs:
             self.ui_queue.put(("error", "No valid configs found in subscription."))
@@ -1170,6 +1433,7 @@ class App(ctk.CTk):
             self._finish()
             return
 
+        self._set_total_count(len(configs))
         rows = {}
         rows_ready = threading.Event()
         self.ui_queue.put(("init_rows", {"configs": configs, "rows": rows, "event": rows_ready}))
@@ -1230,8 +1494,13 @@ class App(ctk.CTk):
         phase2_total = len(phase2_candidates)
         if phase2_total == 0:
             self.set_progress_value(1.0)
-            self.set_status("Completed: 0 healthy configs")
+            counts = self._get_counts_snapshot()
+            self.set_status(
+                f"Completed: Total {counts['total_count']} | Alive {counts['phase1_alive']} | "
+                f"Healthy {counts['phase2_healthy']}"
+            )
             self.ui_queue.put(("healthy", []))
+            self.show_success_summary(counts["total_count"], counts["phase2_healthy"])
             self._finish()
             return
 
@@ -1272,13 +1541,19 @@ class App(ctk.CTk):
         healthy_raw = [item["raw"] for item in healthy]
         self.ui_queue.put(("healthy", healthy_raw))
         self.set_progress_value(1.0)
-        self.set_status(f"Completed: {len(healthy)} healthy configs")
+        counts = self._get_counts_snapshot()
+        self.set_status(
+            f"Completed: Total {counts['total_count']} | Alive {counts['phase1_alive']} | "
+            f"Healthy {counts['phase2_healthy']}"
+        )
+        self.show_success_summary(counts["total_count"], counts["phase2_healthy"])
         self._finish()
 
     def _phase1_task(self, config, outbound, port, rows):
         item_id = rows[config["id"]]
         if self.stop_event.is_set():
             return {"passed": False, "cancelled": True}
+        self._increment_counter("phase1_tested")
         try:
             result = self.connectivity_test(
                 outbound, port, timeout=self.ping_timeout, test_url=self.test_url
@@ -1287,6 +1562,7 @@ class App(ctk.CTk):
                 return {"passed": False, "cancelled": True}
             passed, ping = result
             if passed:
+                self._increment_counter("phase1_alive")
                 ping_value = f"{int(ping)} ms" if ping else "-"
                 if not self.stop_event.is_set():
                     self.ui_queue.put(
@@ -1328,6 +1604,7 @@ class App(ctk.CTk):
         item_id = rows[config["id"]]
         if self.stop_event.is_set():
             return {"passed": False, "cancelled": True}
+        self._increment_counter("phase2_tested")
         ping_ms = result.get("ping_ms")
         try:
             test_result = self.speed_and_geo_test(
@@ -1344,6 +1621,7 @@ class App(ctk.CTk):
                 speed_value = f"{speed:.2f} MB/s"
                 quality = self._compute_quality(speed, min_speed, ping_ms)
                 if speed >= min_speed:
+                    self._increment_counter("phase2_healthy")
                     info = info or {"countryCode": "", "country": "Unknown", "isp": "Unknown"}
                     code = info.get("countryCode") or ""
                     country = info.get("country") or "Unknown"
