@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -14,10 +15,16 @@ import customtkinter as ctk
 import requests
 from tkinter import filedialog, messagebox, ttk
 
+APP_VERSION = "1.0"
 XRAY_PATH = os.path.join(os.path.dirname(__file__), "xray.exe")
 PING_URL = "http://www.google.com/generate_204"
 SPEED_URL = "http://speed.cloudflare.com/__down?bytes=5000000"
 IP_INFO_URL = "http://ip-api.com/json/?fields=status,country,countryCode,isp,message"
+
+
+def _settings_path() -> str:
+    base_dir = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base_dir, "SubCleaner", "settings.json")
 
 
 def _b64_decode(data: str) -> bytes:
@@ -462,84 +469,6 @@ def rename_config(raw: str, new_name: str) -> str:
         return raw
 
 
-def run_xray_test(outbound: dict, local_port: int, test_func):
-    config = build_xray_config(outbound, local_port)
-    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".json")
-    temp_file.close()
-    config_path = temp_file.name
-
-    with open(config_path, "w", encoding="utf-8") as handle:
-        json.dump(config, handle, ensure_ascii=True)
-
-    process = None
-    try:
-        process = subprocess.Popen(
-            [XRAY_PATH, "run", "-c", config_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        time.sleep(0.5)
-        return test_func(local_port)
-    finally:
-        if process and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        try:
-            os.remove(config_path)
-        except OSError:
-            pass
-
-
-def connectivity_test(outbound: dict, local_port: int, timeout: int, test_url: str) -> tuple[bool, float | None]:
-    def _test(port: int):
-        proxies = {
-            "http": f"socks5h://127.0.0.1:{port}",
-            "https": f"socks5h://127.0.0.1:{port}",
-        }
-        start = time.time()
-        response = requests.get(test_url, proxies=proxies, timeout=timeout)
-        if response.status_code == 204:
-            return True, (time.time() - start) * 1000
-        return False, None
-
-    return run_xray_test(outbound, local_port, _test)
-
-
-def speed_and_geo_test(
-    outbound: dict,
-    local_port: int,
-    timeout: int,
-    min_speed: float,
-    geo_timeout: int,
-) -> tuple[float | None, dict | None]:
-    def _test(port: int):
-        proxy_url = f"socks5h://127.0.0.1:{port}"
-        proxies = {"http": proxy_url, "https": proxy_url}
-        start = time.time()
-        total_bytes = 0
-        with requests.get(SPEED_URL, proxies=proxies, timeout=timeout, stream=True) as resp:
-            resp.raise_for_status()
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if time.time() - start > timeout:
-                    break
-
-        elapsed = max(time.time() - start, 0.01)
-        speed_mbps = total_bytes / 1024 / 1024 / elapsed
-        info = None
-        if speed_mbps >= min_speed:
-            info = get_ip_info(proxy_url, timeout=geo_timeout)
-        return speed_mbps, info
-
-    return run_xray_test(outbound, local_port, _test)
-
-
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -553,72 +482,99 @@ class App(ctk.CTk):
         self.ui_queue = queue.Queue()
         self.worker_thread = None
         self.healthy_configs: list[str] = []
+        self.active_processes: dict[int, dict] = {}
+        self.active_lock = threading.Lock()
+        self.output_is_placeholder = True
+        self.sort_state: dict[str, bool] = {}
+        self._save_settings_job = None
+        self.is_running = False
 
-        self.ping_timeout = 5
-        self.download_timeout = 10
-        self.phase1_threads = 20
-        self.test_url = PING_URL
+        settings = self._load_settings()
+        self.ping_timeout = int(settings.get("ping_timeout", 5))
+        self.download_timeout = int(settings.get("download_timeout", 10))
+        self.phase1_threads = int(settings.get("phase1_threads", 10))
+        self.test_url = settings.get("test_url", PING_URL)
 
         self.output_mode = ctk.StringVar(value="Plain List")
-        self.min_speed_var = ctk.DoubleVar(value=2.0)
-        self.phase2_threads_var = ctk.IntVar(value=1)
+        self.advanced_var = ctk.BooleanVar(value=bool(settings.get("advanced_mode", False)))
+        self.min_speed_var = ctk.DoubleVar(value=float(settings.get("min_speed", 2.0)))
+        self.phase2_threads_var = ctk.IntVar(value=int(settings.get("phase2_threads", 1)))
 
         self._build_ui()
+        self._update_min_speed_label()
+        self._update_phase2_label()
+        self._apply_advanced_mode(initial=True)
+        self.on_output_mode_change()
+        self.set_status("Ready")
+        self._show_output_placeholder()
         self.after(100, self.process_ui_queue)
 
     def _build_ui(self):
         top_frame = ctk.CTkFrame(self)
-        top_frame.pack(fill="x", padx=16, pady=12)
+        top_frame.pack(fill="x", padx=16, pady=(12, 6))
 
         url_label = ctk.CTkLabel(top_frame, text="Subscription URL")
-        url_label.grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        url_label.grid(row=0, column=0, sticky="w", padx=8, pady=6)
         self.url_entry = ctk.CTkEntry(top_frame, width=600)
-        self.url_entry.grid(row=0, column=1, sticky="we", padx=8, pady=4)
+        self.url_entry.grid(row=0, column=1, sticky="we", padx=8, pady=6)
 
-        self.min_speed_label = ctk.CTkLabel(top_frame, text="Minimum Speed: 2.00 MB/s")
-        self.min_speed_label.grid(row=1, column=0, sticky="w", padx=8, pady=4)
-        self.min_speed_slider = ctk.CTkSlider(
+        self.start_button = ctk.CTkButton(top_frame, text="Start Test", command=self.start_tests)
+        self.start_button.grid(row=0, column=2, padx=6, pady=6)
+        self.stop_button = ctk.CTkButton(
+            top_frame, text="Stop", command=self.stop_tests, state="disabled"
+        )
+        self.stop_button.grid(row=0, column=3, padx=6, pady=6)
+        self.settings_button = ctk.CTkButton(top_frame, text="Settings", command=self.open_settings)
+        self.settings_button.grid(row=0, column=4, padx=6, pady=6)
+        self.advanced_switch = ctk.CTkSwitch(
             top_frame,
+            text="Advanced",
+            variable=self.advanced_var,
+            command=self.toggle_advanced,
+        )
+        self.advanced_switch.grid(row=0, column=5, padx=6, pady=6)
+        self.about_button = ctk.CTkButton(
+            top_frame,
+            text="About",
+            command=self.open_about,
+            width=90,
+            fg_color="#8A6F00",
+            hover_color="#6E5900",
+        )
+        self.about_button.grid(row=0, column=6, padx=6, pady=6)
+
+        top_frame.columnconfigure(1, weight=1)
+
+        self.advanced_frame = ctk.CTkFrame(self)
+        self.advanced_frame.pack(fill="x", padx=16, pady=(0, 6))
+
+        self.min_speed_label = ctk.CTkLabel(self.advanced_frame, text="Minimum Speed: 2.00 MB/s")
+        self.min_speed_label.grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        self.min_speed_slider = ctk.CTkSlider(
+            self.advanced_frame,
             from_=0.05,
             to=20.0,
             number_of_steps=199,
             variable=self.min_speed_var,
             command=self._update_min_speed_label,
         )
-        self.min_speed_slider.grid(row=1, column=1, sticky="we", padx=8, pady=4)
+        self.min_speed_slider.grid(row=0, column=1, sticky="we", padx=8, pady=4)
 
-        self.phase2_label = ctk.CTkLabel(top_frame, text="Phase 2 Concurrency: 1")
-        self.phase2_label.grid(row=2, column=0, sticky="w", padx=8, pady=4)
+        self.phase2_label = ctk.CTkLabel(
+            self.advanced_frame, text="Speed Test Concurrency: 1"
+        )
+        self.phase2_label.grid(row=1, column=0, sticky="w", padx=8, pady=4)
         self.phase2_slider = ctk.CTkSlider(
-            top_frame,
+            self.advanced_frame,
             from_=1,
             to=5,
             number_of_steps=4,
             variable=self.phase2_threads_var,
             command=self._update_phase2_label,
         )
-        self.phase2_slider.grid(row=2, column=1, sticky="we", padx=8, pady=4)
+        self.phase2_slider.grid(row=1, column=1, sticky="we", padx=8, pady=4)
 
-        self.start_button = ctk.CTkButton(top_frame, text="Start Test", command=self.start_tests)
-        self.start_button.grid(row=0, column=2, rowspan=2, padx=8, pady=4)
-        self.stop_button = ctk.CTkButton(
-            top_frame, text="Stop", command=self.stop_tests, state="disabled"
-        )
-        self.stop_button.grid(row=0, column=3, rowspan=2, padx=8, pady=4)
-        self.settings_button = ctk.CTkButton(
-            top_frame, text="Settings ??", command=self.open_settings
-        )
-        self.settings_button.grid(row=0, column=4, rowspan=2, padx=8, pady=4)
-        self.about_button = ctk.CTkButton(
-            top_frame,
-            text="About / Donate ❤️",
-            command=self.open_about,
-            fg_color="#8A6F00",
-            hover_color="#6E5900",
-        )
-        self.about_button.grid(row=0, column=5, rowspan=2, padx=8, pady=4)
-
-        top_frame.columnconfigure(1, weight=1)
+        self.advanced_frame.columnconfigure(1, weight=1)
 
         table_frame = ctk.CTkFrame(self)
         table_frame.pack(fill="both", expand=True, padx=16, pady=8)
@@ -628,21 +584,27 @@ class App(ctk.CTk):
         tree_container.columnconfigure(0, weight=1)
         tree_container.rowconfigure(0, weight=1)
 
-        columns = ("name", "ping", "speed", "location", "isp", "status")
+        columns = ("quality", "name", "ping", "speed", "location", "isp", "status")
         self.tree = ttk.Treeview(tree_container, columns=columns, show="headings", height=12)
-        self.tree.heading("name", text="Config Name")
-        self.tree.heading("ping", text="Ping")
-        self.tree.heading("speed", text="Speed")
-        self.tree.heading("location", text="Location")
-        self.tree.heading("isp", text="ISP")
-        self.tree.heading("status", text="Status")
-        self.tree.column("name", width=420)
-        self.tree.column("ping", width=100, anchor="center")
-        self.tree.column("speed", width=120, anchor="center")
-        self.tree.column("location", width=120, anchor="center")
+        self.tree.heading("quality", text="Quality", command=lambda: self.sort_tree("quality"))
+        self.tree.heading("name", text="Config Name", command=lambda: self.sort_tree("name"))
+        self.tree.heading("ping", text="Ping", command=lambda: self.sort_tree("ping"))
+        self.tree.heading("speed", text="Speed", command=lambda: self.sort_tree("speed"))
+        self.tree.heading("location", text="Location", command=lambda: self.sort_tree("location"))
+        self.tree.heading("isp", text="ISP", command=lambda: self.sort_tree("isp"))
+        self.tree.heading("status", text="Status", command=lambda: self.sort_tree("status"))
+        self.tree.column("quality", width=80, anchor="center")
+        self.tree.column("name", width=360)
+        self.tree.column("ping", width=90, anchor="center")
+        self.tree.column("speed", width=110, anchor="center")
+        self.tree.column("location", width=130, anchor="center")
         self.tree.column("isp", width=180, anchor="center")
-        self.tree.column("status", width=140, anchor="center")
+        self.tree.column("status", width=150, anchor="center")
         self.tree.grid(row=0, column=0, sticky="nsew")
+
+        self.tree.tag_configure("quality_a", background="#e8f5e9")
+        self.tree.tag_configure("quality_b", background="#fff4e5")
+        self.tree.tag_configure("quality_c", background="#fdecea")
 
         self.tree_scrollbar = ttk.Scrollbar(
             tree_container, orient="vertical", command=self.tree.yview
@@ -650,21 +612,31 @@ class App(ctk.CTk):
         self.tree_scrollbar.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=self.tree_scrollbar.set)
 
-        self.progress = ctk.CTkProgressBar(self)
+        progress_frame = ctk.CTkFrame(self)
+        progress_frame.pack(fill="x", padx=16, pady=8)
+        self.status_label = ctk.CTkLabel(progress_frame, text="Ready")
+        self.status_label.pack(anchor="w", padx=8, pady=(6, 2))
+        self.progress = ctk.CTkProgressBar(progress_frame)
         self.progress.set(0)
-        self.progress.pack(fill="x", padx=16, pady=8)
+        self.progress.pack(fill="x", padx=8, pady=(0, 6))
 
         result_frame = ctk.CTkFrame(self)
         result_frame.pack(fill="both", expand=True, padx=16, pady=8)
+
+        output_header = ctk.CTkLabel(result_frame, text="Healthy Configs Output")
+        output_header.pack(anchor="w", padx=8, pady=(6, 2))
 
         self.output_toggle = ctk.CTkSegmentedButton(
             result_frame,
             values=["Plain List", "Base64 Sub"],
             variable=self.output_mode,
-            command=lambda _: self.refresh_output(),
+            command=self.on_output_mode_change,
         )
         self.output_toggle.set("Plain List")
-        self.output_toggle.pack(anchor="w", padx=8, pady=6)
+        self.output_toggle.pack(anchor="w", padx=8, pady=(0, 2))
+
+        self.output_help_label = ctk.CTkLabel(result_frame, text="")
+        self.output_help_label.pack(anchor="w", padx=8, pady=(0, 6))
 
         self.result_box = ctk.CTkTextbox(result_frame, height=150)
         self.result_box.pack(fill="both", expand=True, padx=8, pady=4)
@@ -672,13 +644,324 @@ class App(ctk.CTk):
         buttons_frame = ctk.CTkFrame(result_frame)
         buttons_frame.pack(fill="x", padx=8, pady=4)
         self.copy_button = ctk.CTkButton(
-            buttons_frame, text="Copy Healthy Sub", command=self.copy_result
+            buttons_frame, text="Copy Healthy Sub", command=self.copy_result, state="disabled"
         )
         self.copy_button.pack(side="left", padx=6)
         self.save_button = ctk.CTkButton(
-            buttons_frame, text="Save to File", command=self.save_result
+            buttons_frame, text="Save to File", command=self.save_result, state="disabled"
         )
         self.save_button.pack(side="left", padx=6)
+
+    def _load_settings(self) -> dict:
+        path = _settings_path()
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+                if isinstance(data, dict):
+                    return data
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return {}
+
+    def _save_settings(self):
+        data = {
+            "advanced_mode": bool(self.advanced_var.get()),
+            "min_speed": float(self.min_speed_var.get()),
+            "phase2_threads": int(self.phase2_threads_var.get()),
+            "ping_timeout": int(self.ping_timeout),
+            "download_timeout": int(self.download_timeout),
+            "phase1_threads": int(self.phase1_threads),
+            "test_url": self.test_url,
+        }
+        path = _settings_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2)
+        finally:
+            self._save_settings_job = None
+
+    def _schedule_settings_save(self):
+        if self._save_settings_job:
+            self.after_cancel(self._save_settings_job)
+        self._save_settings_job = self.after(300, self._save_settings)
+
+    def toggle_advanced(self):
+        self._apply_advanced_mode()
+
+    def _apply_advanced_mode(self, initial: bool = False):
+        advanced = bool(self.advanced_var.get())
+        if advanced:
+            if not self.advanced_frame.winfo_manager():
+                self.advanced_frame.pack(fill="x", padx=16, pady=(0, 6))
+            self.settings_button.grid()
+        else:
+            if self.advanced_frame.winfo_manager():
+                self.advanced_frame.pack_forget()
+            self.settings_button.grid_remove()
+        if not initial:
+            self._schedule_settings_save()
+
+    def on_output_mode_change(self, _value=None):
+        if self.output_mode.get() == "Plain List":
+            help_text = "Plain List: Copy/paste into your client"
+        else:
+            help_text = "Base64: Use as a subscription payload"
+        self.output_help_label.configure(text=help_text)
+        self.refresh_output()
+
+    def _show_output_placeholder(self):
+        self._set_output_content(
+            "Healthy configs will appear here after testing.",
+            is_placeholder=True,
+        )
+
+    def _set_output_content(self, text: str, is_placeholder: bool):
+        self.output_is_placeholder = is_placeholder
+        self.result_box.delete("1.0", "end")
+        self.result_box.insert("end", text)
+        enabled = bool(text.strip()) and not is_placeholder
+        self._set_output_buttons_enabled(enabled)
+
+    def _set_output_buttons_enabled(self, enabled: bool):
+        state = "normal" if enabled else "disabled"
+        self.copy_button.configure(state=state)
+        self.save_button.configure(state=state)
+
+    def set_status(self, text: str):
+        if threading.current_thread() is threading.main_thread():
+            self._set_status_ui(text)
+        else:
+            self.ui_queue.put(("set_status", text))
+
+    def _set_status_ui(self, text: str):
+        self.status_label.configure(text=text)
+
+    def set_running_state(self, is_running: bool):
+        if threading.current_thread() is threading.main_thread():
+            self._set_running_state_ui(is_running)
+        else:
+            self.ui_queue.put(("set_running_state", is_running))
+
+    def _set_running_state_ui(self, is_running: bool):
+        self.is_running = is_running
+        if is_running:
+            self.start_button.configure(state="disabled")
+            self.stop_button.configure(state="normal")
+            self.advanced_switch.configure(state="disabled")
+            self.url_entry.configure(state="disabled")
+            self.settings_button.configure(state="disabled")
+        else:
+            self.start_button.configure(state="normal")
+            self.stop_button.configure(state="disabled")
+            self.advanced_switch.configure(state="normal")
+            self.url_entry.configure(state="normal")
+            self.settings_button.configure(state="normal")
+
+    def update_progress(self, phase: str, done: int, total: int):
+        self.ui_queue.put(
+            (
+                "progress_update",
+                {"phase": phase, "done": int(done), "total": int(total)},
+            )
+        )
+
+    def set_progress_value(self, value: float):
+        self.ui_queue.put(("progress_value", float(value)))
+
+    def _apply_progress_update(self, phase: str, done: int, total: int):
+        if self.stop_event.is_set() or not self.is_running:
+            return
+        ratio = 0.0 if total <= 0 else min(done / max(total, 1), 1.0)
+        if phase == "phase1":
+            progress = ratio * 0.6
+            status = f"Phase 1: Checking connectivity ({done}/{total})"
+        elif phase == "phase2":
+            progress = 0.6 + ratio * 0.4
+            status = f"Phase 2: Testing speed ({done}/{total})"
+        else:
+            progress = ratio
+            status = f"{done}/{total}"
+        self.progress.set(progress)
+        self._set_status_ui(status)
+
+    def add_result_row(self, config: dict) -> str:
+        return self.tree.insert(
+            "",
+            "end",
+            values=("-", config["name"], "-", "-", "-", "-", "Queued"),
+        )
+
+    def sort_tree(self, col: str):
+        reverse = self.sort_state.get(col, False)
+        rows = []
+        for item_id in self.tree.get_children(""):
+            value = self.tree.set(item_id, col)
+            rows.append((self._sort_key(col, value), item_id))
+        rows.sort(reverse=reverse)
+        for index, (_, item_id) in enumerate(rows):
+            self.tree.move(item_id, "", index)
+        self.sort_state[col] = not reverse
+
+    def _sort_key(self, col: str, value: str):
+        if col == "quality":
+            order = {"A": 0, "B": 1, "C": 2}
+            return order.get(value.strip(), 3)
+        if col == "speed":
+            return self._parse_speed_value(value)
+        if col == "ping":
+            return self._parse_ping_value(value)
+        return value.lower()
+
+    def _parse_speed_value(self, value: str) -> float:
+        if not value or value == "-":
+            return -1.0
+        cleaned = value.replace("MB/s", "").strip()
+        try:
+            return float(cleaned)
+        except ValueError:
+            return -1.0
+
+    def _parse_ping_value(self, value: str) -> float:
+        if not value or value == "-":
+            return -1.0
+        cleaned = value.replace("ms", "").strip()
+        try:
+            return float(cleaned)
+        except ValueError:
+            return -1.0
+
+    def _compute_quality(self, speed: float, min_speed: float, ping_ms: float | None) -> str:
+        if speed >= min_speed * 2:
+            if ping_ms is None or ping_ms <= 150:
+                return "A"
+        if speed >= min_speed:
+            return "B"
+        return "C"
+
+    def _register_process(self, process: subprocess.Popen, config_path: str):
+        with self.active_lock:
+            self.active_processes[process.pid] = {
+                "process": process,
+                "config_path": config_path,
+            }
+
+    def _unregister_process(self, process: subprocess.Popen):
+        with self.active_lock:
+            self.active_processes.pop(process.pid, None)
+
+    def _cleanup_process(self, process: subprocess.Popen | None, config_path: str):
+        if process:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+            self._unregister_process(process)
+        try:
+            os.remove(config_path)
+        except OSError:
+            pass
+
+    def _terminate_active_processes(self):
+        with self.active_lock:
+            active = list(self.active_processes.values())
+            self.active_processes.clear()
+        for item in active:
+            process = item.get("process")
+            config_path = item.get("config_path")
+            if process and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+            if config_path:
+                try:
+                    os.remove(config_path)
+                except OSError:
+                    pass
+
+    def run_xray_test(self, outbound: dict, local_port: int, test_func):
+        if self.stop_event.is_set():
+            return None
+        config = build_xray_config(outbound, local_port)
+        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".json")
+        temp_file.close()
+        config_path = temp_file.name
+
+        with open(config_path, "w", encoding="utf-8") as handle:
+            json.dump(config, handle, ensure_ascii=True)
+
+        process = None
+        try:
+            process = subprocess.Popen(
+                [XRAY_PATH, "run", "-c", config_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._register_process(process, config_path)
+            time.sleep(0.4)
+            if self.stop_event.is_set():
+                return None
+            return test_func(local_port)
+        finally:
+            self._cleanup_process(process, config_path)
+
+    def connectivity_test(
+        self, outbound: dict, local_port: int, timeout: int, test_url: str
+    ) -> tuple[bool, float | None] | None:
+        def _test(port: int):
+            if self.stop_event.is_set():
+                return False, None
+            proxies = {
+                "http": f"socks5h://127.0.0.1:{port}",
+                "https": f"socks5h://127.0.0.1:{port}",
+            }
+            start = time.time()
+            response = requests.get(test_url, proxies=proxies, timeout=timeout)
+            if response.status_code == 204:
+                return True, (time.time() - start) * 1000
+            return False, None
+
+        return self.run_xray_test(outbound, local_port, _test)
+
+    def speed_and_geo_test(
+        self,
+        outbound: dict,
+        local_port: int,
+        timeout: int,
+        min_speed: float,
+        geo_timeout: int,
+    ) -> tuple[float | None, dict | None] | None:
+        def _test(port: int):
+            if self.stop_event.is_set():
+                return None, None
+            proxy_url = f"socks5h://127.0.0.1:{port}"
+            proxies = {"http": proxy_url, "https": proxy_url}
+            start = time.time()
+            total_bytes = 0
+            with requests.get(
+                SPEED_URL, proxies=proxies, timeout=timeout, stream=True
+            ) as resp:
+                resp.raise_for_status()
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if time.time() - start > timeout:
+                        break
+
+            elapsed = max(time.time() - start, 0.01)
+            speed_mbps = total_bytes / 1024 / 1024 / elapsed
+            info = None
+            if speed_mbps >= min_speed:
+                info = get_ip_info(proxy_url, timeout=geo_timeout)
+            return speed_mbps, info
+
+        return self.run_xray_test(outbound, local_port, _test)
 
     def _update_min_speed_label(self, value=None):
         speed = float(self.min_speed_var.get())
@@ -687,11 +970,13 @@ class App(ctk.CTk):
             self.min_speed_label.configure(text=f"Minimum Speed: {kbps:.0f} KB/s")
         else:
             self.min_speed_label.configure(text=f"Minimum Speed: {speed:.2f} MB/s")
+        self._schedule_settings_save()
 
     def _update_phase2_label(self, value=None):
         threads = int(round(self.phase2_threads_var.get()))
         self.phase2_threads_var.set(threads)
-        self.phase2_label.configure(text=f"Phase 2 Concurrency: {threads}")
+        self.phase2_label.configure(text=f"Speed Test Concurrency: {threads}")
+        self._schedule_settings_save()
 
     def open_settings(self):
         window = ctk.CTkToplevel(self)
@@ -700,10 +985,10 @@ class App(ctk.CTk):
         window.grab_set()
 
         fields = [
-            ("Ping Timeout (s)", str(self.ping_timeout)),
-            ("Download Timeout (s)", str(self.download_timeout)),
+            ("Connectivity Timeout (s)", str(self.ping_timeout)),
+            ("Speed Test Timeout (s)", str(self.download_timeout)),
             ("Phase 1 Threads", str(self.phase1_threads)),
-            ("Test URL", self.test_url),
+            ("Connectivity URL", self.test_url),
         ]
 
         entries = {}
@@ -718,10 +1003,10 @@ class App(ctk.CTk):
 
         def save_settings():
             try:
-                ping_timeout = int(float(entries["Ping Timeout (s)"].get().strip()))
-                download_timeout = int(float(entries["Download Timeout (s)"].get().strip()))
+                ping_timeout = int(float(entries["Connectivity Timeout (s)"].get().strip()))
+                download_timeout = int(float(entries["Speed Test Timeout (s)"].get().strip()))
                 phase1_threads = int(entries["Phase 1 Threads"].get().strip())
-                test_url = entries["Test URL"].get().strip() or PING_URL
+                test_url = entries["Connectivity URL"].get().strip() or PING_URL
                 if ping_timeout <= 0 or download_timeout <= 0 or phase1_threads <= 0:
                     raise ValueError
             except ValueError:
@@ -732,6 +1017,7 @@ class App(ctk.CTk):
             self.download_timeout = download_timeout
             self.phase1_threads = phase1_threads
             self.test_url = test_url
+            self._schedule_settings_save()
             window.destroy()
 
         button_frame = ctk.CTkFrame(window)
@@ -749,24 +1035,25 @@ class App(ctk.CTk):
                 if action == "init_rows":
                     rows = {}
                     for config in payload["configs"]:
-                        item_id = self.tree.insert(
-                            "", "end", values=(config["name"], "-", "-", "-", "-", "Queued")
-                        )
+                        item_id = self.add_result_row(config)
                         rows[config["id"]] = item_id
                     payload["rows"].update(rows)
                     payload["event"].set()
                 elif action == "update_row":
                     self._update_row(**payload)
-                elif action == "progress":
+                elif action == "progress_update":
+                    self._apply_progress_update(**payload)
+                elif action == "progress_value":
                     self.progress.set(payload)
                 elif action == "result":
-                    self.result_box.delete("1.0", "end")
-                    self.result_box.insert("end", payload)
+                    self._set_output_content(payload, is_placeholder=False)
                 elif action == "healthy":
                     self.healthy_configs = payload
                     self.refresh_output()
-                elif action == "status":
-                    messagebox.showinfo("Info", payload)
+                elif action == "set_status":
+                    self._set_status_ui(payload)
+                elif action == "set_running_state":
+                    self._set_running_state_ui(payload)
                 elif action == "error":
                     messagebox.showerror("Error", payload)
         except queue.Empty:
@@ -774,28 +1061,50 @@ class App(ctk.CTk):
 
         self.after(100, self.process_ui_queue)
 
-    def _update_row(self, item_id, ping=None, speed=None, location=None, isp=None, status=None):
+    def _update_row(
+        self,
+        item_id,
+        quality=None,
+        ping=None,
+        speed=None,
+        location=None,
+        isp=None,
+        status=None,
+    ):
         values = list(self.tree.item(item_id, "values"))
+        if quality is not None:
+            values[0] = quality
         if ping is not None:
-            values[1] = ping
+            values[2] = ping
         if speed is not None:
-            values[2] = speed
+            values[3] = speed
         if location is not None:
-            values[3] = location
+            values[4] = location
         if isp is not None:
-            values[4] = isp
+            values[5] = isp
         if status is not None:
-            values[5] = status
+            values[6] = status
         self.tree.item(item_id, values=values)
+        if quality:
+            tag = None
+            if quality == "A":
+                tag = "quality_a"
+            elif quality == "B":
+                tag = "quality_b"
+            elif quality == "C":
+                tag = "quality_c"
+            self.tree.item(item_id, tags=(tag,) if tag else ())
 
     def refresh_output(self):
+        if not self.healthy_configs:
+            self._show_output_placeholder()
+            return
+        data = "\n".join(self.healthy_configs)
         if self.output_mode.get() == "Plain List":
-            output = "\n".join(self.healthy_configs)
+            output = data
         else:
-            data = "\n".join(self.healthy_configs)
-            output = base64.b64encode(data.encode("utf-8")).decode("utf-8") if data else ""
-        self.result_box.delete("1.0", "end")
-        self.result_box.insert("end", output)
+            output = base64.b64encode(data.encode("utf-8")).decode("utf-8")
+        self._set_output_content(output, is_placeholder=False)
 
     def start_tests(self):
         if self.worker_thread and self.worker_thread.is_alive():
@@ -816,12 +1125,13 @@ class App(ctk.CTk):
             return
 
         self.stop_event.clear()
-        self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.result_box.delete("1.0", "end")
+        self.set_running_state(True)
+        self._terminate_active_processes()
         self.progress.set(0)
+        self.set_status("Starting...")
         self.tree.delete(*self.tree.get_children())
         self.healthy_configs = []
+        self._show_output_placeholder()
 
         self.worker_thread = threading.Thread(
             target=self.run_pipeline, args=(url, min_speed), daemon=True
@@ -831,13 +1141,17 @@ class App(ctk.CTk):
     def stop_tests(self):
         self.stop_event.set()
         self.stop_button.configure(state="disabled")
+        self.set_status("Stopping...")
+        self._terminate_active_processes()
 
     def run_pipeline(self, url: str, min_speed: float):
+        self.set_status("Downloading subscription...")
         try:
             response = requests.get(url, timeout=10)
             response.raise_for_status()
         except Exception as exc:
             self.ui_queue.put(("error", f"Failed to download subscription: {exc}"))
+            self.set_status("Ready")
             self._finish()
             return
 
@@ -845,12 +1159,14 @@ class App(ctk.CTk):
             decoded = decode_subscription(response.text)
         except ValueError as exc:
             self.ui_queue.put(("error", str(exc)))
+            self.set_status("Ready")
             self._finish()
             return
 
         configs = parse_subscription(decoded)
         if not configs:
             self.ui_queue.put(("error", "No valid configs found in subscription."))
+            self.set_status("Ready")
             self._finish()
             return
 
@@ -859,15 +1175,12 @@ class App(ctk.CTk):
         self.ui_queue.put(("init_rows", {"configs": configs, "rows": rows, "event": rows_ready}))
         rows_ready.wait()
 
-        total_steps = len(configs) * 2
-        completed_steps = 0
         healthy = []
         phase2_candidates = []
 
-        def update_progress(delta=1):
-            nonlocal completed_steps
-            completed_steps += delta
-            self.ui_queue.put(("progress", completed_steps / total_steps))
+        phase1_total = len(configs)
+        phase1_done = 0
+        self.update_progress("phase1", 0, phase1_total)
 
         base_port = 10800
         max_workers = max(1, int(self.phase1_threads))
@@ -888,7 +1201,8 @@ class App(ctk.CTk):
                             },
                         )
                     )
-                    update_progress(delta=2)
+                    phase1_done += 1
+                    self.update_progress("phase1", phase1_done, phase1_total)
                     continue
                 port = base_port + index
                 futures.append(
@@ -899,19 +1213,30 @@ class App(ctk.CTk):
                 if self.stop_event.is_set():
                     break
                 result = future.result()
+                if result.get("cancelled"):
+                    continue
+                phase1_done += 1
+                self.update_progress("phase1", phase1_done, phase1_total)
                 if result["passed"]:
                     phase2_candidates.append(result)
-                    update_progress()
-                else:
-                    update_progress(delta=2)
 
         if self.stop_event.is_set():
-            self.ui_queue.put(("status", "Testing stopped by user."))
+            self.set_status("Stopped by user")
             self._finish()
             return
 
         phase2_workers = max(1, int(self.phase2_threads_var.get()))
         base_port = 11800
+        phase2_total = len(phase2_candidates)
+        if phase2_total == 0:
+            self.set_progress_value(1.0)
+            self.set_status("Completed: 0 healthy configs")
+            self.ui_queue.put(("healthy", []))
+            self._finish()
+            return
+
+        phase2_done = 0
+        self.update_progress("phase2", 0, phase2_total)
         with ThreadPoolExecutor(max_workers=phase2_workers) as executor:
             futures = []
             for index, result in enumerate(phase2_candidates):
@@ -932,68 +1257,92 @@ class App(ctk.CTk):
                 if self.stop_event.is_set():
                     break
                 res = future.result()
+                if res.get("cancelled"):
+                    continue
+                phase2_done += 1
                 if res["passed"]:
                     healthy.append(res)
-                update_progress()
+                self.update_progress("phase2", phase2_done, phase2_total)
 
         if self.stop_event.is_set():
-            self.ui_queue.put(("status", "Testing stopped by user."))
+            self.set_status("Stopped by user")
             self._finish()
             return
 
         healthy_raw = [item["raw"] for item in healthy]
         self.ui_queue.put(("healthy", healthy_raw))
-        self.ui_queue.put(("status", f"Finished. Healthy configs: {len(healthy)}"))
+        self.set_progress_value(1.0)
+        self.set_status(f"Completed: {len(healthy)} healthy configs")
         self._finish()
 
     def _phase1_task(self, config, outbound, port, rows):
         item_id = rows[config["id"]]
+        if self.stop_event.is_set():
+            return {"passed": False, "cancelled": True}
         try:
-            passed, ping = connectivity_test(
+            result = self.connectivity_test(
                 outbound, port, timeout=self.ping_timeout, test_url=self.test_url
             )
+            if result is None or self.stop_event.is_set():
+                return {"passed": False, "cancelled": True}
+            passed, ping = result
             if passed:
                 ping_value = f"{int(ping)} ms" if ping else "-"
+                if not self.stop_event.is_set():
+                    self.ui_queue.put(
+                        (
+                            "update_row",
+                            {
+                                "item_id": item_id,
+                                "ping": ping_value,
+                                "status": "Connected",
+                            },
+                        )
+                    )
+                return {
+                    "passed": True,
+                    "config": config,
+                    "outbound": outbound,
+                    "ping_ms": ping,
+                }
+            if not self.stop_event.is_set():
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {
-                            "item_id": item_id,
-                            "ping": ping_value,
-                            "status": "Phase1 OK",
-                        },
+                        {"item_id": item_id, "ping": "-", "status": "No connection"},
                     )
                 )
-                return {"passed": True, "config": config, "outbound": outbound}
-            self.ui_queue.put(
-                (
-                    "update_row",
-                    {"item_id": item_id, "ping": "-", "status": "Dead"},
-                )
-            )
         except Exception:
-            self.ui_queue.put(
-                (
-                    "update_row",
-                    {"item_id": item_id, "ping": "-", "status": "Dead"},
+            if not self.stop_event.is_set():
+                self.ui_queue.put(
+                    (
+                        "update_row",
+                        {"item_id": item_id, "ping": "-", "status": "No connection"},
+                    )
                 )
-            )
         return {"passed": False, "config": config}
 
     def _phase2_task(self, result, port, rows, min_speed):
         config = result["config"]
         outbound = result["outbound"]
         item_id = rows[config["id"]]
+        if self.stop_event.is_set():
+            return {"passed": False, "cancelled": True}
+        ping_ms = result.get("ping_ms")
         try:
-            speed, info = speed_and_geo_test(
+            test_result = self.speed_and_geo_test(
                 outbound,
                 port,
                 timeout=self.download_timeout,
                 min_speed=min_speed,
                 geo_timeout=5,
             )
+            if test_result is None or self.stop_event.is_set():
+                return {"passed": False, "cancelled": True}
+            speed, info = test_result
             if speed is not None:
                 speed_value = f"{speed:.2f} MB/s"
+                quality = self._compute_quality(speed, min_speed, ping_ms)
                 if speed >= min_speed:
                     info = info or {"countryCode": "", "country": "Unknown", "isp": "Unknown"}
                     code = info.get("countryCode") or ""
@@ -1008,54 +1357,64 @@ class App(ctk.CTk):
                         prefix = "Unknown"
                     new_name = f"{prefix} - {config['name']}"
                     updated_raw = rename_config(config["raw"], new_name)
+                    if not self.stop_event.is_set():
+                        self.ui_queue.put(
+                            (
+                                "update_row",
+                                {
+                                    "item_id": item_id,
+                                    "quality": quality,
+                                    "speed": speed_value,
+                                    "location": location,
+                                    "isp": isp,
+                                    "status": "Healthy",
+                                },
+                            )
+                        )
+                    return {"passed": True, "config": config, "raw": updated_raw}
+                if not self.stop_event.is_set():
                     self.ui_queue.put(
                         (
                             "update_row",
                             {
                                 "item_id": item_id,
+                                "quality": quality,
                                 "speed": speed_value,
-                                "location": location,
-                                "isp": isp,
-                                "status": "Healthy",
+                                "status": "Below minimum",
                             },
                         )
                     )
-                    return {"passed": True, "config": config, "raw": updated_raw}
+                return {"passed": False, "config": config}
+            if not self.stop_event.is_set():
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {
-                            "item_id": item_id,
-                            "speed": speed_value,
-                            "status": "Too Slow",
-                        },
+                        {"item_id": item_id, "speed": "-", "status": "Test failed"},
                     )
                 )
-                return {"passed": False, "config": config}
-            self.ui_queue.put(
-                (
-                    "update_row",
-                    {"item_id": item_id, "speed": "-", "status": "Failed"},
-                )
-            )
         except Exception:
-            self.ui_queue.put(
-                (
-                    "update_row",
-                    {"item_id": item_id, "speed": "-", "status": "Failed"},
+            if not self.stop_event.is_set():
+                self.ui_queue.put(
+                    (
+                        "update_row",
+                        {"item_id": item_id, "speed": "-", "status": "Test failed"},
+                    )
                 )
-            )
         return {"passed": False, "config": config}
 
     def copy_result(self):
+        if self.output_is_placeholder:
+            return
         content = self.result_box.get("1.0", "end").strip()
         if not content:
             return
         self.clipboard_clear()
         self.clipboard_append(content)
-        self.ui_queue.put(("status", "Healthy subscription copied to clipboard."))
+        self.set_status("Healthy subscription copied to clipboard.")
 
     def save_result(self):
+        if self.output_is_placeholder:
+            return
         content = self.result_box.get("1.0", "end").strip()
         if not content:
             return
@@ -1069,14 +1428,15 @@ class App(ctk.CTk):
                 handle.write(content)
                 if self.output_mode.get() == "Plain List" and content:
                     handle.write("\n")
-            self.ui_queue.put(("status", "Saved successfully."))
+            self.set_status("Saved successfully.")
         except OSError as exc:
             self.ui_queue.put(("error", f"Failed to save file: {exc}"))
 
     def _finish(self):
         self.stop_event.clear()
-        self.start_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
+        self.is_running = False
+        self._terminate_active_processes()
+        self.set_running_state(False)
 
 
 class AboutWindow(ctk.CTkToplevel):
@@ -1089,7 +1449,9 @@ class AboutWindow(ctk.CTkToplevel):
         self._build_ui()
 
     def _build_ui(self):
-        header = ctk.CTkLabel(self, text="SubCleaner v1.0", font=ctk.CTkFont(size=16))
+        header = ctk.CTkLabel(
+            self, text=f"SubCleaner v{APP_VERSION}", font=ctk.CTkFont(size=16)
+        )
         header.pack(anchor="w", padx=16, pady=(16, 8))
 
         description = ctk.CTkLabel(
@@ -1103,13 +1465,32 @@ class AboutWindow(ctk.CTkToplevel):
         info_frame = ctk.CTkFrame(self)
         info_frame.pack(fill="x", padx=16, pady=(0, 12))
 
+        self._add_info_row(info_frame, "App Version", f"v{APP_VERSION}", None)
+        self._add_info_row(
+            info_frame,
+            "Xray",
+            self._get_xray_info(),
+            None,
+            wraplength=260,
+        )
         self._add_info_row(info_frame, "Developer", "Vidson Seraj", None)
         self._add_info_row(info_frame, "Email", "vidson313@gmail.com", "mailto:vidson313@gmail.com")
         self._add_info_row(info_frame, "Telegram", "@mhmd.seraj", "https://t.me/mhmd_seraj")
         self._add_info_row(info_frame, "Instagram", "@mhmd.seraj", "https://instagram.com/mhmd.seraj")
         self._add_info_row(info_frame, "GitHub", "vidson313", "https://github.com/vidson313")
 
-        donate_header = ctk.CTkLabel(self, text="Support / Donate ☕", font=ctk.CTkFont(size=16))
+        transparency = ctk.CTkLabel(
+            self,
+            text=(
+                "Transparency: Tests use google.com/generate_204, "
+                "speed.cloudflare.com, and ip-api.com."
+            ),
+            wraplength=410,
+            justify="left",
+        )
+        transparency.pack(anchor="w", padx=16, pady=(4, 12))
+
+        donate_header = ctk.CTkLabel(self, text="Support / Donate", font=ctk.CTkFont(size=16))
         donate_header.pack(anchor="w", padx=16, pady=(8, 6))
 
         donate_desc = ctk.CTkLabel(self, text="Support the project with crypto:")
@@ -1122,15 +1503,36 @@ class AboutWindow(ctk.CTkToplevel):
         self._add_wallet_row(donate_frame, "TRX (Tron)", "YOUR_TRX_ADDRESS")
         self._add_wallet_row(donate_frame, "BTC", "YOUR_BTC_ADDRESS")
 
-    def _add_info_row(self, parent, label, value, link):
+    def _add_info_row(self, parent, label, value, link, wraplength=None):
         row = ctk.CTkFrame(parent)
         row.pack(fill="x", padx=10, pady=6)
         ctk.CTkLabel(row, text=f"{label}:", width=110, anchor="w").pack(side="left")
-        value_label = ctk.CTkLabel(row, text=value, anchor="w")
+        value_label = ctk.CTkLabel(
+            row, text=value, anchor="w", wraplength=wraplength or 0
+        )
         value_label.pack(side="left", padx=8, expand=True, fill="x")
         if link:
             value_label.configure(cursor="hand2")
             value_label.bind("<Button-1>", lambda _e, url=link: webbrowser.open(url))
+
+    def _get_xray_info(self) -> str:
+        if not os.path.exists(XRAY_PATH):
+            return "Not found"
+        try:
+            modified = time.strftime(
+                "%Y-%m-%d", time.localtime(os.path.getmtime(XRAY_PATH))
+            )
+        except OSError:
+            modified = "Unknown"
+        try:
+            hasher = hashlib.sha256()
+            with open(XRAY_PATH, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+            digest = hasher.hexdigest()
+        except OSError:
+            digest = "Unavailable"
+        return f"Modified {modified}, SHA256 {digest}"
 
     def _add_wallet_row(self, parent, coin, address):
         row = ctk.CTkFrame(parent)
