@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import queue
+import socket
 import subprocess
 import tempfile
 import threading
@@ -31,6 +32,19 @@ def _b64_decode(data: str) -> bytes:
     data = data.strip()
     padding = "=" * (-len(data) % 4)
     return base64.urlsafe_b64decode(data + padding)
+
+
+def download_subscription(url: str) -> str:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        )
+    }
+    response = requests.get(url, headers=headers, timeout=(5, 25))
+    response.raise_for_status()
+    return response.text
 
 
 def decode_subscription(text: str) -> str:
@@ -506,12 +520,18 @@ class App(ctk.CTk):
         self.download_timeout = int(settings.get("download_timeout", 10))
         self.phase1_threads = int(settings.get("phase1_threads", 10))
         self.test_url = settings.get("test_url", PING_URL)
+        self.fallback_url = settings.get("fallback_url", "")
+        self.connectivity_retries = int(settings.get("connectivity_retries", 2))
+        self.retry_delay_ms = int(settings.get("retry_delay_ms", 500))
+        self.speed_warmup_kb = int(settings.get("speed_warmup_kb", 256))
 
         self.output_mode = ctk.StringVar(value="Plain List")
         self.input_mode = ctk.StringVar(value="Subscription URL")
         self.advanced_var = ctk.BooleanVar(value=bool(settings.get("advanced_mode", False)))
         self.min_speed_var = ctk.DoubleVar(value=float(settings.get("min_speed", 2.0)))
         self.phase2_threads_var = ctk.IntVar(value=int(settings.get("phase2_threads", 1)))
+        self.fail_policy_var = ctk.StringVar(value=settings.get("fail_policy", "Balanced"))
+        self.keep_unstable_var = ctk.BooleanVar(value=bool(settings.get("keep_unstable", False)))
         self.paste_placeholder = "Paste vmess://, vless://, trojan://, ss:// (one per line)"
         self.paste_is_placeholder = False
 
@@ -527,7 +547,7 @@ class App(ctk.CTk):
         self.after(100, self.process_ui_queue)
 
     def _build_ui(self):
-        top_frame = ctk.CTkFrame(self)
+        top_frame = ctk.CTkFrame(self, fg_color="#171A21")
         top_frame.grid(row=0, column=0, sticky="we", padx=16, pady=(12, 6))
 
         self.input_mode_toggle = ctk.CTkSegmentedButton(
@@ -544,6 +564,7 @@ class App(ctk.CTk):
         self.url_entry.grid(row=1, column=1, sticky="we", padx=8, pady=6)
 
         self.start_button = ctk.CTkButton(top_frame, text="Start Test", command=self.start_tests)
+        self.start_button.configure(fg_color="#2563EB", hover_color="#3B82F6")
         self.start_button.grid(row=0, column=2, padx=6, pady=6)
         self.stop_button = ctk.CTkButton(
             top_frame, text="Stop", command=self.stop_tests, state="disabled"
@@ -569,6 +590,9 @@ class App(ctk.CTk):
         self.about_button.grid(row=0, column=6, padx=6, pady=6)
 
         top_frame.columnconfigure(1, weight=1)
+        top_frame.grid_rowconfigure(2, minsize=6)
+        top_bar_accent = ctk.CTkFrame(top_frame, fg_color="#1E2230", corner_radius=0, height=6)
+        top_bar_accent.grid(row=2, column=0, columnspan=7, sticky="we", padx=0, pady=(0, 0))
 
         self.scroll_frame = ctk.CTkScrollableFrame(self)
         self.scroll_frame.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 12))
@@ -639,9 +663,11 @@ class App(ctk.CTk):
 
         table_frame = ctk.CTkFrame(self.scroll_frame)
         table_frame.grid(row=2, column=0, sticky="nsew", padx=8, pady=8)
+        table_frame.grid_rowconfigure(0, weight=1)
+        table_frame.grid_columnconfigure(0, weight=1)
 
         tree_container = ctk.CTkFrame(table_frame)
-        tree_container.pack(fill="both", expand=True, padx=8, pady=8)
+        tree_container.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         tree_container.columnconfigure(0, weight=1)
         tree_container.rowconfigure(0, weight=1)
 
@@ -679,12 +705,18 @@ class App(ctk.CTk):
         self.status_label.pack(anchor="w", padx=8, pady=(6, 2))
         self.progress = ctk.CTkProgressBar(progress_frame)
         self.progress.set(0)
+        self.progress.configure(progress_color="#3B82F6", fg_color="#1F2937")
         self.progress.pack(fill="x", padx=8, pady=(0, 6))
 
         result_frame = ctk.CTkFrame(self.scroll_frame)
         result_frame.grid(row=4, column=0, sticky="nsew", padx=8, pady=(0, 8))
 
-        output_header = ctk.CTkLabel(result_frame, text="Healthy Configs Output")
+        output_header = ctk.CTkLabel(
+            result_frame,
+            text="Healthy Configs Output",
+            fg_color="#1E2230",
+            corner_radius=6,
+        )
         output_header.pack(anchor="w", padx=8, pady=(6, 2))
 
         self.output_toggle = ctk.CTkSegmentedButton(
@@ -733,6 +765,12 @@ class App(ctk.CTk):
             "download_timeout": int(self.download_timeout),
             "phase1_threads": int(self.phase1_threads),
             "test_url": self.test_url,
+            "fallback_url": self.fallback_url,
+            "connectivity_retries": int(self.connectivity_retries),
+            "retry_delay_ms": int(self.retry_delay_ms),
+            "speed_warmup_kb": int(self.speed_warmup_kb),
+            "fail_policy": self.fail_policy_var.get(),
+            "keep_unstable": bool(self.keep_unstable_var.get()),
         }
         path = _settings_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1080,6 +1118,33 @@ class App(ctk.CTk):
         except ValueError:
             return -1.0
 
+    def _is_dns_error(self, exc: Exception) -> bool:
+        cause = getattr(exc, "__cause__", None)
+        if isinstance(cause, socket.gaierror):
+            return True
+        message = str(exc).lower()
+        return "name or service not known" in message or "getaddrinfo failed" in message
+
+    def _classify_request_error(self, exc: Exception) -> tuple[str, str]:
+        if isinstance(exc, requests.exceptions.Timeout):
+            return "retryable", "Timeout"
+        if isinstance(exc, requests.exceptions.SSLError):
+            return "fatal_tls", "TLS error"
+        if isinstance(
+            exc,
+            (
+                requests.exceptions.InvalidSchema,
+                requests.exceptions.InvalidURL,
+                requests.exceptions.MissingSchema,
+            ),
+        ):
+            return "fatal_protocol", "Protocol error"
+        if isinstance(exc, requests.exceptions.ConnectionError):
+            if self._is_dns_error(exc):
+                return "retryable", "DNS error"
+            return "retryable", "Connection error"
+        return "other", "Request error"
+
     def _compute_quality(self, speed: float, min_speed: float, ping_ms: float | None) -> str:
         if speed >= min_speed * 2:
             if ping_ms is None or ping_ms <= 150:
@@ -1161,19 +1226,83 @@ class App(ctk.CTk):
 
     def connectivity_test(
         self, outbound: dict, local_port: int, timeout: int, test_url: str
-    ) -> tuple[bool, float | None] | None:
+    ) -> dict | None:
         def _test(port: int):
             if self.stop_event.is_set():
-                return False, None
+                return None
             proxies = {
                 "http": f"socks5h://127.0.0.1:{port}",
                 "https": f"socks5h://127.0.0.1:{port}",
             }
-            start = time.time()
-            response = requests.get(test_url, proxies=proxies, timeout=timeout)
-            if response.status_code == 204:
-                return True, (time.time() - start) * 1000
-            return False, None
+            urls = [test_url]
+            if self.fallback_url:
+                urls.append(self.fallback_url)
+            retries = max(0, int(self.connectivity_retries))
+            delay_sec = max(0, int(self.retry_delay_ms)) / 1000
+            fail_policy = self.fail_policy_var.get()
+
+            last_kind = "other"
+            last_reason = "Unknown"
+
+            for attempt in range(retries + 1):
+                if self.stop_event.is_set():
+                    return None
+                if attempt > 0 and delay_sec > 0:
+                    time.sleep(delay_sec)
+
+                fatal_kind = None
+                fatal_reason = None
+                retryable_reason = None
+                other_reason = None
+
+                for url in urls:
+                    if not url:
+                        continue
+                    try:
+                        start = time.time()
+                        response = requests.get(url, proxies=proxies, timeout=timeout)
+                        if response.status_code == 204:
+                            return {"alive": True, "ping_ms": (time.time() - start) * 1000}
+                        other_reason = other_reason or f"HTTP {response.status_code}"
+                    except requests.exceptions.RequestException as exc:
+                        kind, reason = self._classify_request_error(exc)
+                        if kind in ("fatal_tls", "fatal_protocol"):
+                            fatal_kind = kind
+                            fatal_reason = fatal_reason or reason
+                        elif kind == "retryable":
+                            retryable_reason = retryable_reason or reason
+                        else:
+                            other_reason = other_reason or reason
+
+                if fatal_kind:
+                    last_kind = fatal_kind
+                    last_reason = fatal_reason or "TLS error"
+                    break
+                if retryable_reason:
+                    last_kind = "retryable"
+                    last_reason = retryable_reason
+                    if fail_policy == "Strict":
+                        break
+                    if attempt < retries:
+                        continue
+                    break
+                if other_reason:
+                    last_kind = "other"
+                    last_reason = other_reason
+                    break
+
+            unstable = False
+            if last_kind not in ("fatal_tls", "fatal_protocol"):
+                if fail_policy == "Lenient":
+                    unstable = True
+                elif self.keep_unstable_var.get():
+                    unstable = True
+
+            return {
+                "alive": False,
+                "unstable": unstable,
+                "reason": last_reason,
+            }
 
         return self.run_xray_test(outbound, local_port, _test)
 
@@ -1190,6 +1319,20 @@ class App(ctk.CTk):
                 return None, None
             proxy_url = f"socks5h://127.0.0.1:{port}"
             proxies = {"http": proxy_url, "https": proxy_url}
+            warmup_kb = max(0, int(self.speed_warmup_kb))
+            if warmup_kb > 0:
+                warmup_url = f"http://speed.cloudflare.com/__down?bytes={warmup_kb * 1024}"
+                try:
+                    with requests.get(
+                        warmup_url, proxies=proxies, timeout=timeout, stream=True
+                    ) as resp:
+                        resp.raise_for_status()
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if not chunk:
+                                break
+                except Exception:
+                    if self.stop_event.is_set():
+                        return None, None
             start = time.time()
             total_bytes = 0
             with requests.get(
@@ -1230,7 +1373,7 @@ class App(ctk.CTk):
     def open_settings(self):
         window = ctk.CTkToplevel(self)
         window.title("SubCleaner - Settings")
-        window.geometry("420x320")
+        window.geometry("460x520")
         window.grab_set()
 
         fields = [
@@ -1238,6 +1381,10 @@ class App(ctk.CTk):
             ("Speed Test Timeout (s)", str(self.download_timeout)),
             ("Phase 1 Threads", str(self.phase1_threads)),
             ("Connectivity URL", self.test_url),
+            ("Connectivity Fallback URL", self.fallback_url),
+            ("Connectivity Retries", str(self.connectivity_retries)),
+            ("Retry Delay (ms)", str(self.retry_delay_ms)),
+            ("Speed Warmup Size (KB)", str(self.speed_warmup_kb)),
         ]
 
         entries = {}
@@ -1248,7 +1395,26 @@ class App(ctk.CTk):
             entry.grid(row=idx, column=1, sticky="we", padx=12, pady=8)
             entries[label] = entry
 
+        current_row = len(fields)
         window.columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(window, text="Fail Policy").grid(
+            row=current_row, column=0, sticky="w", padx=12, pady=8
+        )
+        fail_menu = ctk.CTkOptionMenu(
+            window,
+            values=["Strict", "Balanced", "Lenient"],
+            variable=self.fail_policy_var,
+            width=220,
+        )
+        fail_menu.grid(row=current_row, column=1, sticky="we", padx=12, pady=8)
+        current_row += 1
+
+        keep_check = ctk.CTkCheckBox(
+            window, text="Keep Unstable Configs", variable=self.keep_unstable_var
+        )
+        keep_check.grid(row=current_row, column=0, columnspan=2, sticky="w", padx=12, pady=8)
+        current_row += 1
 
         def save_settings():
             try:
@@ -1256,7 +1422,13 @@ class App(ctk.CTk):
                 download_timeout = int(float(entries["Speed Test Timeout (s)"].get().strip()))
                 phase1_threads = int(entries["Phase 1 Threads"].get().strip())
                 test_url = entries["Connectivity URL"].get().strip() or PING_URL
+                fallback_url = entries["Connectivity Fallback URL"].get().strip()
+                connectivity_retries = int(entries["Connectivity Retries"].get().strip())
+                retry_delay_ms = int(entries["Retry Delay (ms)"].get().strip())
+                speed_warmup_kb = int(entries["Speed Warmup Size (KB)"].get().strip())
                 if ping_timeout <= 0 or download_timeout <= 0 or phase1_threads <= 0:
+                    raise ValueError
+                if connectivity_retries < 0 or retry_delay_ms < 0 or speed_warmup_kb < 0:
                     raise ValueError
             except ValueError:
                 messagebox.showerror("Error", "Please enter valid positive numbers.")
@@ -1266,11 +1438,15 @@ class App(ctk.CTk):
             self.download_timeout = download_timeout
             self.phase1_threads = phase1_threads
             self.test_url = test_url
+            self.fallback_url = fallback_url
+            self.connectivity_retries = connectivity_retries
+            self.retry_delay_ms = retry_delay_ms
+            self.speed_warmup_kb = speed_warmup_kb
             self._schedule_settings_save()
             window.destroy()
 
         button_frame = ctk.CTkFrame(window)
-        button_frame.grid(row=len(fields), column=0, columnspan=2, pady=12)
+        button_frame.grid(row=current_row, column=0, columnspan=2, pady=12)
         ctk.CTkButton(button_frame, text="Save", command=save_settings).pack(side="left", padx=8)
         ctk.CTkButton(button_frame, text="Cancel", command=window.destroy).pack(side="left", padx=8)
 
@@ -1418,8 +1594,7 @@ class App(ctk.CTk):
         else:
             self.set_status("Downloading subscription...")
             try:
-                response = requests.get(source, timeout=10)
-                response.raise_for_status()
+                response_text = download_subscription(source)
             except Exception as exc:
                 self.ui_queue.put(("error", f"Failed to download subscription: {exc}"))
                 self.set_status("Ready")
@@ -1427,7 +1602,7 @@ class App(ctk.CTk):
                 return
 
             try:
-                decoded = decode_subscription(response.text)
+                decoded = decode_subscription(response_text)
             except ValueError as exc:
                 self.ui_queue.put(("error", str(exc)))
                 self.set_status("Ready")
@@ -1569,8 +1744,8 @@ class App(ctk.CTk):
             )
             if result is None or self.stop_event.is_set():
                 return {"passed": False, "cancelled": True}
-            passed, ping = result
-            if passed:
+            if result.get("alive"):
+                ping = result.get("ping_ms")
                 self._increment_counter("phase1_alive")
                 ping_value = f"{int(ping)} ms" if ping else "-"
                 if not self.stop_event.is_set():
@@ -1580,7 +1755,7 @@ class App(ctk.CTk):
                             {
                                 "item_id": item_id,
                                 "ping": ping_value,
-                                "status": "Connected",
+                                "status": "Alive",
                             },
                         )
                     )
@@ -1590,11 +1765,25 @@ class App(ctk.CTk):
                     "outbound": outbound,
                     "ping_ms": ping,
                 }
+            reason = result.get("reason", "Failed")
+            if result.get("unstable") and self.keep_unstable_var.get():
+                if not self.stop_event.is_set():
+                    self.ui_queue.put(
+                        (
+                            "update_row",
+                            {
+                                "item_id": item_id,
+                                "ping": "-",
+                                "status": f"Unstable ({reason})",
+                            },
+                        )
+                    )
+                return {"passed": False, "config": config, "unstable": True}
             if not self.stop_event.is_set():
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {"item_id": item_id, "ping": "-", "status": "No connection"},
+                        {"item_id": item_id, "ping": "-", "status": f"Dead ({reason})"},
                     )
                 )
         except Exception:
@@ -1602,7 +1791,7 @@ class App(ctk.CTk):
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {"item_id": item_id, "ping": "-", "status": "No connection"},
+                        {"item_id": item_id, "ping": "-", "status": "Dead (Error)"},
                     )
                 )
         return {"passed": False, "config": config}
@@ -1667,7 +1856,7 @@ class App(ctk.CTk):
                                 "item_id": item_id,
                                 "quality": quality,
                                 "speed": speed_value,
-                                "status": "Below minimum",
+                                "status": "Dead (Too slow)",
                             },
                         )
                     )
@@ -1676,7 +1865,7 @@ class App(ctk.CTk):
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {"item_id": item_id, "speed": "-", "status": "Test failed"},
+                        {"item_id": item_id, "speed": "-", "status": "Dead (Test failed)"},
                     )
                 )
         except Exception:
@@ -1684,7 +1873,7 @@ class App(ctk.CTk):
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {"item_id": item_id, "speed": "-", "status": "Test failed"},
+                        {"item_id": item_id, "speed": "-", "status": "Dead (Test failed)"},
                     )
                 )
         return {"passed": False, "config": config}
