@@ -477,6 +477,9 @@ class App(ctk.CTk):
 
         self.title("SubCleaner - V2Ray Subscription Refiner")
         self.geometry("1020x760")
+        self.minsize(980, 720)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
 
         self.stop_event = threading.Event()
         self.ui_queue = queue.Queue()
@@ -525,7 +528,7 @@ class App(ctk.CTk):
 
     def _build_ui(self):
         top_frame = ctk.CTkFrame(self)
-        top_frame.pack(fill="x", padx=16, pady=(12, 6))
+        top_frame.grid(row=0, column=0, sticky="we", padx=16, pady=(12, 6))
 
         self.input_mode_toggle = ctk.CTkSegmentedButton(
             top_frame,
@@ -567,7 +570,13 @@ class App(ctk.CTk):
 
         top_frame.columnconfigure(1, weight=1)
 
-        self.paste_frame = ctk.CTkFrame(top_frame)
+        self.scroll_frame = ctk.CTkScrollableFrame(self)
+        self.scroll_frame.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 12))
+        self.scroll_frame.grid_columnconfigure(0, weight=1)
+        self.scroll_frame.grid_rowconfigure(2, weight=1)
+        self.scroll_frame.grid_rowconfigure(4, weight=1)
+
+        self.paste_frame = ctk.CTkFrame(self.scroll_frame)
         self.paste_label = ctk.CTkLabel(
             self.paste_frame, text="Paste Configs (one per line)"
         )
@@ -595,10 +604,10 @@ class App(ctk.CTk):
         )
         self.clear_paste_button.pack(side="left", padx=4)
 
-        self.paste_frame.grid(row=1, column=0, columnspan=2, sticky="we", padx=8, pady=6)
+        self.paste_frame.grid(row=0, column=0, sticky="ew", padx=8, pady=(0, 8))
 
-        self.advanced_frame = ctk.CTkFrame(self)
-        self.advanced_frame.pack(fill="x", padx=16, pady=(0, 6))
+        self.advanced_frame = ctk.CTkFrame(self.scroll_frame)
+        self.advanced_frame.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
 
         self.min_speed_label = ctk.CTkLabel(self.advanced_frame, text="Minimum Speed: 2.00 MB/s")
         self.min_speed_label.grid(row=0, column=0, sticky="w", padx=8, pady=4)
@@ -628,8 +637,8 @@ class App(ctk.CTk):
 
         self.advanced_frame.columnconfigure(1, weight=1)
 
-        table_frame = ctk.CTkFrame(self)
-        table_frame.pack(fill="both", expand=True, padx=16, pady=8)
+        table_frame = ctk.CTkFrame(self.scroll_frame)
+        table_frame.grid(row=2, column=0, sticky="nsew", padx=8, pady=8)
 
         tree_container = ctk.CTkFrame(table_frame)
         tree_container.pack(fill="both", expand=True, padx=8, pady=8)
@@ -664,16 +673,16 @@ class App(ctk.CTk):
         self.tree_scrollbar.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=self.tree_scrollbar.set)
 
-        progress_frame = ctk.CTkFrame(self)
-        progress_frame.pack(fill="x", padx=16, pady=8)
+        progress_frame = ctk.CTkFrame(self.scroll_frame)
+        progress_frame.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
         self.status_label = ctk.CTkLabel(progress_frame, text="Ready")
         self.status_label.pack(anchor="w", padx=8, pady=(6, 2))
         self.progress = ctk.CTkProgressBar(progress_frame)
         self.progress.set(0)
         self.progress.pack(fill="x", padx=8, pady=(0, 6))
 
-        result_frame = ctk.CTkFrame(self)
-        result_frame.pack(fill="both", expand=True, padx=16, pady=8)
+        result_frame = ctk.CTkFrame(self.scroll_frame)
+        result_frame.grid(row=4, column=0, sticky="nsew", padx=8, pady=(0, 8))
 
         output_header = ctk.CTkLabel(result_frame, text="Healthy Configs Output")
         output_header.pack(anchor="w", padx=8, pady=(6, 2))
@@ -745,11 +754,11 @@ class App(ctk.CTk):
         advanced = bool(self.advanced_var.get())
         if advanced:
             if not self.advanced_frame.winfo_manager():
-                self.advanced_frame.pack(fill="x", padx=16, pady=(0, 6))
+                self.advanced_frame.grid()
             self.settings_button.grid()
         else:
             if self.advanced_frame.winfo_manager():
-                self.advanced_frame.pack_forget()
+                self.advanced_frame.grid_remove()
             self.settings_button.grid_remove()
         if not initial:
             self._schedule_settings_save()
