@@ -558,10 +558,10 @@ class App(ctk.CTk):
         )
         self.input_mode_toggle.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=6)
 
-        self.url_label = ctk.CTkLabel(top_frame, text="Subscription URL")
+        self.url_label = ctk.CTkLabel(top_frame, text="Subscription URL", width=130)
         self.url_label.grid(row=1, column=0, sticky="w", padx=8, pady=6)
         self.url_entry = ctk.CTkEntry(top_frame, width=600)
-        self.url_entry.grid(row=1, column=1, sticky="we", padx=8, pady=6)
+        self.url_entry.grid(row=1, column=1, columnspan=6, sticky="we", padx=8, pady=6)
 
         self.start_button = ctk.CTkButton(top_frame, text="Start Test", command=self.start_tests)
         self.start_button.configure(fg_color="#2563EB", hover_color="#3B82F6")
@@ -570,15 +570,24 @@ class App(ctk.CTk):
             top_frame, text="Stop", command=self.stop_tests, state="disabled"
         )
         self.stop_button.grid(row=0, column=3, padx=6, pady=6)
+        self.reset_button = ctk.CTkButton(
+            top_frame,
+            text="Reset",
+            command=self.reset_app,
+            fg_color="#DC2626",
+            hover_color="#B91C1C",
+            state="normal",
+        )
+        self.reset_button.grid(row=0, column=4, padx=6, pady=6)
         self.settings_button = ctk.CTkButton(top_frame, text="Settings", command=self.open_settings)
-        self.settings_button.grid(row=0, column=4, padx=6, pady=6)
+        self.settings_button.grid(row=0, column=5, padx=6, pady=6)
         self.advanced_switch = ctk.CTkSwitch(
             top_frame,
             text="Advanced",
             variable=self.advanced_var,
             command=self.toggle_advanced,
         )
-        self.advanced_switch.grid(row=0, column=5, padx=6, pady=6)
+        self.advanced_switch.grid(row=0, column=6, padx=6, pady=6)
         self.about_button = ctk.CTkButton(
             top_frame,
             text="About",
@@ -587,12 +596,13 @@ class App(ctk.CTk):
             fg_color="#8A6F00",
             hover_color="#6E5900",
         )
-        self.about_button.grid(row=0, column=6, padx=6, pady=6)
+        self.about_button.grid(row=0, column=7, padx=6, pady=6)
 
-        top_frame.columnconfigure(1, weight=1)
+        for col in range(1, 7):
+            top_frame.columnconfigure(col, weight=1)
         top_frame.grid_rowconfigure(2, minsize=6)
         top_bar_accent = ctk.CTkFrame(top_frame, fg_color="#1E2230", corner_radius=0, height=6)
-        top_bar_accent.grid(row=2, column=0, columnspan=7, sticky="we", padx=0, pady=(0, 0))
+        top_bar_accent.grid(row=2, column=0, columnspan=8, sticky="we", padx=0, pady=(0, 0))
 
         self.scroll_frame = ctk.CTkScrollableFrame(self)
         self.scroll_frame.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 12))
@@ -1197,6 +1207,23 @@ class App(ctk.CTk):
                 except OSError:
                     pass
 
+    def _stop_worker_thread(self, timeout: float = 8.0) -> bool:
+        if self.worker_thread and self.worker_thread.is_alive():
+            self.worker_thread.join(timeout=timeout)
+            still_alive = self.worker_thread.is_alive()
+            if not still_alive:
+                self.worker_thread = None
+            return still_alive
+        self.worker_thread = None
+        return False
+
+    def _clear_ui_queue(self):
+        try:
+            while True:
+                self.ui_queue.get_nowait()
+        except queue.Empty:
+            return
+
     def run_xray_test(self, outbound: dict, local_port: int, test_func):
         if self.stop_event.is_set():
             return None
@@ -1580,6 +1607,27 @@ class App(ctk.CTk):
         self.stop_button.configure(state="disabled")
         self.set_status("Stopping...")
         self._terminate_active_processes()
+
+    def reset_app(self):
+        # Force-stop any ongoing work and return UI to the initial state.
+        self.stop_event.set()
+        self._terminate_active_processes()
+        thread_alive = self._stop_worker_thread()
+        self._clear_ui_queue()
+        status_text = "Ready"
+        if thread_alive:
+            # Keep stop flag raised if background thread is still winding down.
+            status_text = "Stopping... please wait a moment, then retry reset."
+        else:
+            self.stop_event.clear()
+        self._reset_counters()
+        self.tree.delete(*self.tree.get_children())
+        self.healthy_configs = []
+        self._show_output_placeholder()
+        self.progress.set(0)
+        self.status_mode = "message"
+        self.set_status(status_text)
+        self.set_running_state(False)
 
     def run_pipeline(self, source: str, min_speed: float, mode: str):
         if mode == "Paste Configs":
