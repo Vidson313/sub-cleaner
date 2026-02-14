@@ -577,8 +577,8 @@ class App(ctk.CTk):
             top_frame,
             text="Reset",
             command=self.reset_app,
-            fg_color="#DC2626",
-            hover_color="#B91C1C",
+            fg_color="#D90F0F",
+            hover_color="#921717",
             state="normal",
         )
         self.reset_button.grid(row=0, column=4, padx=6, pady=6)
@@ -596,8 +596,8 @@ class App(ctk.CTk):
             text="About",
             command=self.open_about,
             width=90,
-            fg_color="#8A6F00",
-            hover_color="#6E5900",
+            fg_color="#4F50DB",
+            hover_color="#2424AE",
         )
         self.about_button.grid(row=0, column=7, padx=6, pady=6)
 
@@ -725,7 +725,7 @@ class App(ctk.CTk):
         self.status_label.pack(anchor="w", padx=8, pady=(6, 2))
         self.progress = ctk.CTkProgressBar(progress_frame)
         self.progress.set(0)
-        self.progress.configure(progress_color="#3B82F6", fg_color="#1F2937")
+        self.progress.configure(progress_color="#FFFCFB", fg_color="#093FB4")
         self.progress.pack(fill="x", padx=8, pady=(0, 6))
 
         result_frame = ctk.CTkFrame(self.scroll_frame)
