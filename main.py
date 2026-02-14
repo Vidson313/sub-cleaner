@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import customtkinter as ctk
 import requests
+import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_VERSION = "1.0"
@@ -504,6 +505,8 @@ class App(ctk.CTk):
         self.output_is_placeholder = True
         self.sort_state: dict[str, bool] = {}
         self._save_settings_job = None
+        self.row_config_map: dict[str, str] = {}
+        self.row_map_lock = threading.Lock()
         self.is_running = False
         self.status_mode = "message"
         self.last_phase = None
@@ -698,6 +701,7 @@ class App(ctk.CTk):
         self.tree.column("isp", width=180, anchor="center")
         self.tree.column("status", width=150, anchor="center")
         self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
 
         self.tree.tag_configure("quality_a", background="#e8f5e9")
         self.tree.tag_configure("quality_b", background="#fff4e5")
@@ -708,6 +712,12 @@ class App(ctk.CTk):
         )
         self.tree_scrollbar.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=self.tree_scrollbar.set)
+
+        self.tree_menu = tk.Menu(self, tearoff=0)
+        self.tree_menu.add_command(label="Copy Config", command=self.copy_selected_config)
+
+        self.tree_menu = tk.Menu(self, tearoff=0)
+        self.tree_menu.add_command(label="Copy Config", command=self.copy_selected_config)
 
         progress_frame = ctk.CTkFrame(self.scroll_frame)
         progress_frame.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
@@ -948,6 +958,14 @@ class App(ctk.CTk):
             seen.add(item)
             lines.append(item)
         return "\n".join(lines)
+
+    def _set_row_config(self, item_id: str, raw: str):
+        with self.row_map_lock:
+            self.row_config_map[item_id] = raw
+
+    def _get_row_config(self, item_id: str) -> str:
+        with self.row_map_lock:
+            return self.row_config_map.get(item_id, "")
 
     def _reset_counters(self):
         with self.count_lock:
@@ -1489,6 +1507,7 @@ class App(ctk.CTk):
                     for config in payload["configs"]:
                         item_id = self.add_result_row(config)
                         rows[config["id"]] = item_id
+                        self._set_row_config(item_id, config["raw"])
                     payload["rows"].update(rows)
                     payload["event"].set()
                 elif action == "update_row":
@@ -1594,6 +1613,8 @@ class App(ctk.CTk):
         self.progress.set(0)
         self.set_status("Starting...")
         self.tree.delete(*self.tree.get_children())
+        with self.row_map_lock:
+            self.row_config_map.clear()
         self.healthy_configs = []
         self._show_output_placeholder()
 
@@ -1622,6 +1643,8 @@ class App(ctk.CTk):
             self.stop_event.clear()
         self._reset_counters()
         self.tree.delete(*self.tree.get_children())
+        with self.row_map_lock:
+            self.row_config_map.clear()
         self.healthy_configs = []
         self._show_output_placeholder()
         self.progress.set(0)
@@ -1881,6 +1904,7 @@ class App(ctk.CTk):
                         prefix = "Unknown"
                     new_name = f"{prefix} - {config['name']}"
                     updated_raw = rename_config(config["raw"], new_name)
+                    self._set_row_config(item_id, updated_raw)
                     if not self.stop_event.is_set():
                         self.ui_queue.put(
                             (
@@ -1925,6 +1949,29 @@ class App(ctk.CTk):
                     )
                 )
         return {"passed": False, "config": config}
+
+    def _on_tree_right_click(self, event):
+        item_id = self.tree.identify_row(event.y)
+        if not item_id:
+            return
+        self.tree.selection_set(item_id)
+        try:
+            self.tree_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.tree_menu.grab_release()
+
+    def copy_selected_config(self):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        item_id = selection[0]
+        raw = self._get_row_config(item_id)
+        if not raw:
+            self.set_status("No config available for this row.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(raw)
+        self.set_status("Config copied to clipboard.")
 
     def copy_result(self):
         if self.output_is_placeholder:
