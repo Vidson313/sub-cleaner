@@ -1,4 +1,5 @@
 import base64
+import ctypes
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import customtkinter as ctk
 import requests
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 APP_VERSION = "1.0"
@@ -22,6 +24,46 @@ XRAY_PATH = os.path.join(os.path.dirname(__file__), "xray.exe")
 PING_URL = "http://www.google.com/generate_204"
 SPEED_URL = "http://speed.cloudflare.com/__down?bytes=5000000"
 IP_INFO_URL = "http://ip-api.com/json/?fields=status,country,countryCode,isp,message"
+
+COLOR_PRIMARY = "#3B82F6"
+COLOR_PRIMARY_HOVER = "#2563EB"
+COLOR_DANGER = "#EF4444"
+COLOR_DANGER_HOVER = "#DC2626"
+COLOR_GHOST_BORDER = "#2A3344"
+COLOR_GHOST_TEXT = "#E5E7EB"
+COLOR_PANEL_BG = "#111827"
+COLOR_PANEL_BORDER = "#1F2937"
+COLOR_STATUS_SUCCESS = "#16A34A"
+COLOR_STATUS_WARNING = "#F59E0B"
+COLOR_STATUS_ERROR = "#DC2626"
+COLOR_STATUS_MUTED = "#9CA3AF"
+COLOR_INPUT_VALID = "#22C55E"
+COLOR_INPUT_INVALID = "#EF4444"
+
+CURRENT_LANG = "EN"
+
+
+def _bi(en: str, fa: str) -> str:
+    return fa if CURRENT_LANG == "FA" else en
+
+
+def _ui_font_family() -> str:
+    return "Peyda" if CURRENT_LANG == "FA" else "Segoe UI"
+
+
+INPUT_MODE_URL = "url"
+INPUT_MODE_PASTE = "paste"
+OUTPUT_MODE_PLAIN = "plain"
+OUTPUT_MODE_B64 = "b64"
+
+INPUT_MODE_LABELS = {
+    INPUT_MODE_URL: ("Subscription URL", "لینک اشتراک"),
+    INPUT_MODE_PASTE: ("Paste Configs", "پیست کانفیگ‌ها"),
+}
+OUTPUT_MODE_LABELS = {
+    OUTPUT_MODE_PLAIN: ("Plain List", "لیست ساده"),
+    OUTPUT_MODE_B64: ("Base64 Sub", "ساب Base64"),
+}
 
 
 def _settings_path() -> str:
@@ -51,7 +93,9 @@ def download_subscription(url: str) -> str:
 def decode_subscription(text: str) -> str:
     raw = (text or "").strip()
     if not raw:
-        raise ValueError("Subscription content is empty.")
+        raise ValueError(
+            _bi("Subscription content is empty.", "محتوای اشتراک خالی است.")
+        )
 
     try:
         decoded = _b64_decode(raw).decode("utf-8", errors="ignore").strip()
@@ -490,7 +534,7 @@ class App(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("dark-blue")
 
-        self.title("SubCleaner - V2Ray Subscription Refiner")
+        self.title(_bi("SubCleaner - V2Ray Subscription Refiner", "ساب‌کلینر - پالایش اشتراک V2Ray"))
         self.geometry("1020x760")
         self.minsize(980, 720)
         self.grid_columnconfigure(0, weight=1)
@@ -517,6 +561,8 @@ class App(ctk.CTk):
         self.phase1_alive = 0
         self.phase2_tested = 0
         self.phase2_healthy = 0
+        self.about_overlay = None
+        self.about_visible = False
 
         settings = self._load_settings()
         self.ping_timeout = int(settings.get("ping_timeout", 5))
@@ -528,94 +574,203 @@ class App(ctk.CTk):
         self.retry_delay_ms = int(settings.get("retry_delay_ms", 500))
         self.speed_warmup_kb = int(settings.get("speed_warmup_kb", 256))
 
-        self.output_mode = ctk.StringVar(value="Plain List")
-        self.input_mode = ctk.StringVar(value="Subscription URL")
+        self.input_mode_key = INPUT_MODE_URL
+        self.output_mode_key = OUTPUT_MODE_PLAIN
+        self.input_mode = ctk.StringVar(
+            value=_bi(*INPUT_MODE_LABELS[self.input_mode_key])
+        )
+        self.output_mode = ctk.StringVar(
+            value=_bi(*OUTPUT_MODE_LABELS[self.output_mode_key])
+        )
         self.advanced_var = ctk.BooleanVar(value=bool(settings.get("advanced_mode", False)))
         self.min_speed_var = ctk.DoubleVar(value=float(settings.get("min_speed", 2.0)))
         self.phase2_threads_var = ctk.IntVar(value=int(settings.get("phase2_threads", 1)))
         self.fail_policy_var = ctk.StringVar(value=settings.get("fail_policy", "Balanced"))
         self.keep_unstable_var = ctk.BooleanVar(value=bool(settings.get("keep_unstable", False)))
-        self.paste_placeholder = "Paste vmess://, vless://, trojan://, ss:// (one per line)"
+        self.paste_placeholder = _bi(
+            "Paste vmess://, vless://, trojan://, ss:// (one per line)",
+            "پیست vmess://, vless://, trojan://, ss:// (هر خط یکی)",
+        )
         self.paste_is_placeholder = False
+        self.url_valid_state = "neutral"
+        self.lang_var = ctk.StringVar(value=CURRENT_LANG)
+        self.font_title = ctk.CTkFont(size=14, weight="bold")
+        self.font_label = ctk.CTkFont(size=12, weight="normal")
+        self.font_data = ctk.CTkFont(size=12, weight="bold")
+        self.font_caption = ctk.CTkFont(size=11, weight="normal")
+        self.font_body = self.font_label
 
+        self._load_persian_fonts()
         self._build_ui()
+        self._apply_language_ui()
+        self.bind("<Configure>", self._on_root_resize)
         self._set_paste_placeholder()
         self._update_min_speed_label()
         self._update_phase2_label()
         self._apply_advanced_mode(initial=True)
         self._apply_input_mode(initial=True)
         self.on_output_mode_change()
-        self.set_status("Ready")
+        self.set_status(_bi("Ready", "آماده"))
         self._show_output_placeholder()
         self.after(100, self.process_ui_queue)
 
     def _build_ui(self):
-        top_frame = ctk.CTkFrame(self, fg_color="#171A21")
+        top_frame = ctk.CTkFrame(
+            self,
+            fg_color=COLOR_PANEL_BG,
+            border_width=1,
+            border_color=COLOR_PANEL_BORDER,
+        )
         top_frame.grid(row=0, column=0, sticky="we", padx=16, pady=(12, 6))
 
         self.input_mode_toggle = ctk.CTkSegmentedButton(
             top_frame,
-            values=["Subscription URL", "Paste Configs"],
+            values=[
+                _bi(*INPUT_MODE_LABELS[INPUT_MODE_URL]),
+                _bi(*INPUT_MODE_LABELS[INPUT_MODE_PASTE]),
+            ],
             variable=self.input_mode,
             command=self.on_input_mode_change,
         )
-        self.input_mode_toggle.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=6)
+        self.input_mode_toggle.grid(row=0, column=0, columnspan=1, sticky="w", padx=8, pady=6)
+        self.lang_menu = ctk.CTkOptionMenu(
+            top_frame,
+            values=["EN", "FA"],
+            variable=self.lang_var,
+            command=self.on_language_change,
+            width=70,
+        )
+        self.lang_menu.grid(row=0, column=1, padx=6, pady=6, sticky="w")
 
-        self.url_label = ctk.CTkLabel(top_frame, text="Subscription URL", width=130)
+        self.url_label = ctk.CTkLabel(
+            top_frame,
+            text=_bi("Subscription URL", "لینک اشتراک"),
+            width=130,
+            font=self.font_label,
+        )
         self.url_label.grid(row=1, column=0, sticky="w", padx=8, pady=6)
-        self.url_entry = ctk.CTkEntry(top_frame, width=600)
-        self.url_entry.grid(row=1, column=1, columnspan=6, sticky="we", padx=8, pady=6)
+        self.url_entry = ctk.CTkEntry(
+            top_frame, width=600, border_color=COLOR_PANEL_BORDER
+        )
+        self.url_entry.grid(row=1, column=1, columnspan=4, sticky="we", padx=8, pady=6)
+        self.url_paste_button = ctk.CTkButton(
+            top_frame,
+            text=_bi("Paste", "پیست"),
+            command=self.paste_url_from_clipboard,
+            fg_color="transparent",
+            hover_color=COLOR_PANEL_BORDER,
+            border_width=1,
+            border_color=COLOR_GHOST_BORDER,
+            text_color=COLOR_GHOST_TEXT,
+            width=80,
+        )
+        self.url_paste_button.grid(row=1, column=5, padx=6, pady=6)
+        self.url_valid_label = ctk.CTkLabel(
+            top_frame,
+            text="",
+            text_color=COLOR_STATUS_MUTED,
+            width=90,
+            anchor="w",
+            font=self.font_caption,
+        )
+        self.url_valid_label.grid(row=1, column=6, padx=6, pady=6, sticky="w")
+        self.url_entry.bind("<KeyRelease>", self._update_start_state)
+        self.url_entry.bind("<FocusOut>", self._update_start_state)
 
-        self.start_button = ctk.CTkButton(top_frame, text="Start Test", command=self.start_tests)
-        self.start_button.configure(fg_color="#2563EB", hover_color="#3B82F6")
+        self.start_button = ctk.CTkButton(
+            top_frame, text=_bi("Start Test", "شروع تست"), command=self.start_tests
+        )
+        self.start_button.configure(
+            fg_color=COLOR_PRIMARY,
+            hover_color=COLOR_PRIMARY_HOVER,
+        )
         self.start_button.grid(row=0, column=2, padx=6, pady=6)
         self.stop_button = ctk.CTkButton(
-            top_frame, text="Stop", command=self.stop_tests, state="disabled"
+            top_frame, text=_bi("Stop", "توقف"), command=self.stop_tests, state="disabled"
+        )
+        self.stop_button.configure(
+            fg_color="transparent",
+            hover_color=COLOR_PANEL_BORDER,
+            border_width=1,
+            border_color=COLOR_GHOST_BORDER,
+            text_color=COLOR_GHOST_TEXT,
         )
         self.stop_button.grid(row=0, column=3, padx=6, pady=6)
         self.reset_button = ctk.CTkButton(
             top_frame,
-            text="Reset",
+            text=_bi("Reset", "ریست"),
             command=self.reset_app,
-            fg_color="#D90F0F",
-            hover_color="#921717",
+            fg_color=COLOR_DANGER,
+            hover_color=COLOR_DANGER_HOVER,
             state="normal",
         )
         self.reset_button.grid(row=0, column=4, padx=6, pady=6)
-        self.settings_button = ctk.CTkButton(top_frame, text="Settings", command=self.open_settings)
+        self.settings_button = ctk.CTkButton(
+            top_frame, text=_bi("Settings", "تنظیمات"), command=self.open_settings
+        )
+        self.settings_button.configure(
+            fg_color="transparent",
+            hover_color=COLOR_PANEL_BORDER,
+            border_width=1,
+            border_color=COLOR_GHOST_BORDER,
+            text_color=COLOR_GHOST_TEXT,
+        )
         self.settings_button.grid(row=0, column=5, padx=6, pady=6)
+        self.advanced_container = ctk.CTkFrame(top_frame, fg_color="transparent")
+        self.advanced_container.grid(row=0, column=6, padx=6, pady=6, sticky="w")
         self.advanced_switch = ctk.CTkSwitch(
-            top_frame,
-            text="Advanced",
+            self.advanced_container,
+            text=_bi("Advanced", "پیشرفته"),
             variable=self.advanced_var,
             command=self.toggle_advanced,
         )
-        self.advanced_switch.grid(row=0, column=6, padx=6, pady=6)
+        self.advanced_switch.grid(row=0, column=0, sticky="w")
+        self.advanced_hint = ctk.CTkLabel(
+            self.advanced_container,
+            text=_bi("Tune speed & retries", "تنظیم سرعت و تلاش‌مجدد"),
+            text_color=COLOR_STATUS_MUTED,
+            font=self.font_caption,
+        )
+        self.advanced_hint.grid(row=1, column=0, sticky="w", pady=(2, 0))
         self.about_button = ctk.CTkButton(
             top_frame,
-            text="About",
+            text=_bi("About", "درباره"),
             command=self.open_about,
             width=90,
-            fg_color="#4F50DB",
-            hover_color="#2424AE",
+            fg_color="transparent",
+            hover_color=COLOR_PANEL_BORDER,
+            border_width=1,
+            border_color=COLOR_GHOST_BORDER,
+            text_color=COLOR_GHOST_TEXT,
         )
         self.about_button.grid(row=0, column=7, padx=6, pady=6)
 
-        for col in range(1, 7):
+        top_frame.columnconfigure(1, weight=0)
+        for col in range(2, 5):
             top_frame.columnconfigure(col, weight=1)
+        top_frame.columnconfigure(5, weight=0)
+        top_frame.columnconfigure(6, weight=0)
+        top_frame.columnconfigure(7, weight=0)
         top_frame.grid_rowconfigure(2, minsize=6)
         top_bar_accent = ctk.CTkFrame(top_frame, fg_color="#1E2230", corner_radius=0, height=6)
         top_bar_accent.grid(row=2, column=0, columnspan=8, sticky="we", padx=0, pady=(0, 0))
 
-        self.scroll_frame = ctk.CTkScrollableFrame(self)
+        self.scroll_frame = ctk.CTkScrollableFrame(self, fg_color="transparent")
         self.scroll_frame.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 12))
         self.scroll_frame.grid_columnconfigure(0, weight=1)
         self.scroll_frame.grid_rowconfigure(2, weight=1)
         self.scroll_frame.grid_rowconfigure(4, weight=1)
 
-        self.paste_frame = ctk.CTkFrame(self.scroll_frame)
+        self.paste_frame = ctk.CTkFrame(
+            self.scroll_frame,
+            fg_color=COLOR_PANEL_BG,
+            border_width=1,
+            border_color=COLOR_PANEL_BORDER,
+        )
         self.paste_label = ctk.CTkLabel(
-            self.paste_frame, text="Paste Configs (one per line)"
+            self.paste_frame,
+            text=_bi("Paste Configs (one per line)", "پیست کانفیگ‌ها (هر خط یکی)"),
+            font=self.font_label,
         )
         self.paste_label.pack(anchor="w", padx=8, pady=(6, 2))
         self.paste_text = ctk.CTkTextbox(self.paste_frame, height=130)
@@ -627,26 +782,35 @@ class App(ctk.CTk):
         paste_buttons.pack(fill="x", padx=8, pady=(0, 6))
         self.paste_clipboard_button = ctk.CTkButton(
             paste_buttons,
-            text="Paste from Clipboard",
+            text=_bi("Paste from Clipboard", "پیست از کلیپ‌بورد"),
             command=self.paste_from_clipboard,
             width=170,
         )
         self.paste_clipboard_button.pack(side="left", padx=4)
         self.load_paste_button = ctk.CTkButton(
-            paste_buttons, text="Load from File", command=self.load_paste_file, width=140
+            paste_buttons, text=_bi("Load from File", "بارگذاری فایل"), command=self.load_paste_file, width=140
         )
         self.load_paste_button.pack(side="left", padx=4)
         self.clear_paste_button = ctk.CTkButton(
-            paste_buttons, text="Clear", command=self.clear_paste_text, width=90
+            paste_buttons, text=_bi("Clear", "پاک‌کردن"), command=self.clear_paste_text, width=90
         )
         self.clear_paste_button.pack(side="left", padx=4)
 
-        self.paste_frame.grid(row=0, column=0, sticky="ew", padx=8, pady=(0, 8))
+        self.paste_frame.grid(row=0, column=0, sticky="ew", padx=8, pady=(0, 10))
 
-        self.advanced_frame = ctk.CTkFrame(self.scroll_frame)
-        self.advanced_frame.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
+        self.advanced_frame = ctk.CTkFrame(
+            self.scroll_frame,
+            fg_color=COLOR_PANEL_BG,
+            border_width=1,
+            border_color=COLOR_PANEL_BORDER,
+        )
+        self.advanced_frame.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 10))
 
-        self.min_speed_label = ctk.CTkLabel(self.advanced_frame, text="Minimum Speed: 2.00 MB/s")
+        self.min_speed_label = ctk.CTkLabel(
+            self.advanced_frame,
+            text=_bi("Minimum Speed: 2.00 MB/s", "حداقل سرعت: 2.00 MB/s"),
+            font=self.font_label,
+        )
         self.min_speed_label.grid(row=0, column=0, sticky="w", padx=8, pady=4)
         self.min_speed_slider = ctk.CTkSlider(
             self.advanced_frame,
@@ -657,9 +821,15 @@ class App(ctk.CTk):
             command=self._update_min_speed_label,
         )
         self.min_speed_slider.grid(row=0, column=1, sticky="we", padx=8, pady=4)
+        self.min_speed_entry = ctk.CTkEntry(self.advanced_frame, width=80)
+        self.min_speed_entry.grid(row=0, column=2, sticky="e", padx=8, pady=4)
+        self.min_speed_entry.bind("<Return>", self._on_min_speed_entry_commit)
+        self.min_speed_entry.bind("<FocusOut>", self._on_min_speed_entry_commit)
 
         self.phase2_label = ctk.CTkLabel(
-            self.advanced_frame, text="Speed Test Concurrency: 1"
+            self.advanced_frame,
+            text=_bi("Speed Test Concurrency: 1", "همزمانی تست سرعت: 1"),
+            font=self.font_label,
         )
         self.phase2_label.grid(row=1, column=0, sticky="w", padx=8, pady=4)
         self.phase2_slider = ctk.CTkSlider(
@@ -671,28 +841,47 @@ class App(ctk.CTk):
             command=self._update_phase2_label,
         )
         self.phase2_slider.grid(row=1, column=1, sticky="we", padx=8, pady=4)
+        self.phase2_entry = ctk.CTkEntry(self.advanced_frame, width=80)
+        self.phase2_entry.grid(row=1, column=2, sticky="e", padx=8, pady=4)
+        self.phase2_entry.bind("<Return>", self._on_phase2_entry_commit)
+        self.phase2_entry.bind("<FocusOut>", self._on_phase2_entry_commit)
 
         self.advanced_frame.columnconfigure(1, weight=1)
 
-        table_frame = ctk.CTkFrame(self.scroll_frame)
-        table_frame.grid(row=2, column=0, sticky="nsew", padx=8, pady=8)
+        table_frame = ctk.CTkFrame(
+            self.scroll_frame,
+            fg_color=COLOR_PANEL_BG,
+            border_width=1,
+            border_color=COLOR_PANEL_BORDER,
+        )
+        table_frame.grid(row=2, column=0, sticky="nsew", padx=8, pady=10)
         table_frame.grid_rowconfigure(0, weight=1)
         table_frame.grid_columnconfigure(0, weight=1)
 
-        tree_container = ctk.CTkFrame(table_frame)
+        tree_container = ctk.CTkFrame(table_frame, fg_color="transparent")
         tree_container.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         tree_container.columnconfigure(0, weight=1)
         tree_container.rowconfigure(0, weight=1)
 
+        self.tree_style = ttk.Style()
+        self.tree_style.configure("Treeview", font=("Segoe UI", 10), rowheight=24)
+        self.tree_style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
+
         columns = ("quality", "name", "ping", "speed", "location", "isp", "status")
         self.tree = ttk.Treeview(tree_container, columns=columns, show="headings", height=12)
-        self.tree.heading("quality", text="Quality", command=lambda: self.sort_tree("quality"))
-        self.tree.heading("name", text="Config Name", command=lambda: self.sort_tree("name"))
-        self.tree.heading("ping", text="Ping", command=lambda: self.sort_tree("ping"))
-        self.tree.heading("speed", text="Speed", command=lambda: self.sort_tree("speed"))
-        self.tree.heading("location", text="Location", command=lambda: self.sort_tree("location"))
-        self.tree.heading("isp", text="ISP", command=lambda: self.sort_tree("isp"))
-        self.tree.heading("status", text="Status", command=lambda: self.sort_tree("status"))
+        self.tree.heading("quality", text=_bi("Quality", "کیفیت"), command=lambda: self.sort_tree("quality"))
+        self.tree.heading("name", text=_bi("Config Name", "نام کانفیگ"), command=lambda: self.sort_tree("name"))
+        self.tree.heading(
+            "ping", text=_bi("Ping (ms)", "پینگ (ms)"), command=lambda: self.sort_tree("ping")
+        )
+        self.tree.heading(
+            "speed",
+            text=_bi("Speed (MB/s)", "سرعت (MB/s)"),
+            command=lambda: self.sort_tree("speed"),
+        )
+        self.tree.heading("location", text=_bi("Location", "موقعیت"), command=lambda: self.sort_tree("location"))
+        self.tree.heading("isp", text=_bi("ISP", "ISP"), command=lambda: self.sort_tree("isp"))
+        self.tree.heading("status", text=_bi("Status", "وضعیت"), command=lambda: self.sort_tree("status"))
         self.tree.column("quality", width=80, anchor="center")
         self.tree.column("name", width=360)
         self.tree.column("ping", width=90, anchor="center")
@@ -706,6 +895,10 @@ class App(ctk.CTk):
         self.tree.tag_configure("quality_a", background="#e8f5e9")
         self.tree.tag_configure("quality_b", background="#fff4e5")
         self.tree.tag_configure("quality_c", background="#fdecea")
+        self.tree.tag_configure("status_alive", foreground=COLOR_STATUS_SUCCESS)
+        self.tree.tag_configure("status_dead", foreground=COLOR_STATUS_ERROR)
+        self.tree.tag_configure("status_testing", foreground=COLOR_STATUS_WARNING)
+        self.tree.tag_configure("status_queued", foreground=COLOR_STATUS_MUTED)
 
         self.tree_scrollbar = ttk.Scrollbar(
             tree_container, orient="vertical", command=self.tree.yview
@@ -714,54 +907,95 @@ class App(ctk.CTk):
         self.tree.configure(yscrollcommand=self.tree_scrollbar.set)
 
         self.tree_menu = tk.Menu(self, tearoff=0)
-        self.tree_menu.add_command(label="Copy Config", command=self.copy_selected_config)
+        self.tree_menu.add_command(
+            label=_bi("Copy Config", "کپی کانفیگ"),
+            command=self.copy_selected_config,
+        )
 
-        self.tree_menu = tk.Menu(self, tearoff=0)
-        self.tree_menu.add_command(label="Copy Config", command=self.copy_selected_config)
-
-        progress_frame = ctk.CTkFrame(self.scroll_frame)
-        progress_frame.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
-        self.status_label = ctk.CTkLabel(progress_frame, text="Ready")
+        progress_frame = ctk.CTkFrame(
+            self.scroll_frame,
+            fg_color=COLOR_PANEL_BG,
+            border_width=1,
+            border_color=COLOR_PANEL_BORDER,
+        )
+        progress_frame.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 10))
+        self.status_label = ctk.CTkLabel(
+            progress_frame, text=_bi("Ready", "آماده"), font=self.font_label
+        )
         self.status_label.pack(anchor="w", padx=8, pady=(6, 2))
         self.progress = ctk.CTkProgressBar(progress_frame)
         self.progress.set(0)
-        self.progress.configure(progress_color="#FFFCFB", fg_color="#093FB4")
+        self.progress.configure(progress_color=COLOR_PRIMARY, fg_color=COLOR_PANEL_BORDER)
         self.progress.pack(fill="x", padx=8, pady=(0, 6))
 
-        result_frame = ctk.CTkFrame(self.scroll_frame)
-        result_frame.grid(row=4, column=0, sticky="nsew", padx=8, pady=(0, 8))
-
-        output_header = ctk.CTkLabel(
-            result_frame,
-            text="Healthy Configs Output",
-            fg_color="#1E2230",
-            corner_radius=6,
+        self.result_frame = ctk.CTkFrame(
+            self.scroll_frame,
+            fg_color=COLOR_PANEL_BG,
+            border_width=1,
+            border_color=COLOR_PANEL_BORDER,
         )
-        output_header.pack(anchor="w", padx=8, pady=(6, 2))
+        self.result_frame.grid(row=4, column=0, sticky="nsew", padx=8, pady=(0, 8))
+
+        output_header_frame = ctk.CTkFrame(self.result_frame, fg_color="transparent")
+        output_header_frame.pack(fill="x", padx=8, pady=(6, 2))
+        self.output_header_label = ctk.CTkLabel(
+            output_header_frame,
+            text=_bi("Healthy Configs Output", "خروجی کانفیگ‌های سالم"),
+            fg_color=COLOR_PANEL_BORDER,
+            corner_radius=6,
+            font=self.font_title,
+        )
+        self.output_header_label.pack(side="left", padx=(0, 8))
+        self.output_count_label = ctk.CTkLabel(
+            output_header_frame,
+            text=self._format_healthy_count(0),
+            text_color=COLOR_STATUS_MUTED,
+            font=self.font_data,
+        )
+        self.output_count_label.pack(side="left")
 
         self.output_toggle = ctk.CTkSegmentedButton(
-            result_frame,
-            values=["Plain List", "Base64 Sub"],
+            self.result_frame,
+            values=[
+                _bi(*OUTPUT_MODE_LABELS[OUTPUT_MODE_PLAIN]),
+                _bi(*OUTPUT_MODE_LABELS[OUTPUT_MODE_B64]),
+            ],
             variable=self.output_mode,
             command=self.on_output_mode_change,
         )
-        self.output_toggle.set("Plain List")
+        self.output_toggle.set(_bi(*OUTPUT_MODE_LABELS[self.output_mode_key]))
         self.output_toggle.pack(anchor="w", padx=8, pady=(0, 2))
 
-        self.output_help_label = ctk.CTkLabel(result_frame, text="")
+        self.output_help_label = ctk.CTkLabel(
+            self.result_frame, text="", font=self.font_caption
+        )
         self.output_help_label.pack(anchor="w", padx=8, pady=(0, 6))
 
-        self.result_box = ctk.CTkTextbox(result_frame, height=150)
+        self.result_box = ctk.CTkTextbox(self.result_frame, height=150)
         self.result_box.pack(fill="both", expand=True, padx=8, pady=4)
 
-        buttons_frame = ctk.CTkFrame(result_frame)
+        buttons_frame = ctk.CTkFrame(self.result_frame, fg_color="transparent")
         buttons_frame.pack(fill="x", padx=8, pady=4)
         self.copy_button = ctk.CTkButton(
-            buttons_frame, text="Copy Healthy Sub", command=self.copy_result, state="disabled"
+            buttons_frame,
+            text=_bi("Copy Healthy Sub", "کپی اشتراک سالم"),
+            command=self.copy_result,
+            state="disabled",
+        )
+        self.copy_button.configure(
+            fg_color=COLOR_PRIMARY,
+            hover_color=COLOR_PRIMARY_HOVER,
         )
         self.copy_button.pack(side="left", padx=6)
         self.save_button = ctk.CTkButton(
-            buttons_frame, text="Save to File", command=self.save_result, state="disabled"
+            buttons_frame, text=_bi("Save to File", "ذخیره به فایل"), command=self.save_result, state="disabled"
+        )
+        self.save_button.configure(
+            fg_color="transparent",
+            hover_color=COLOR_PANEL_BORDER,
+            border_width=1,
+            border_color=COLOR_GHOST_BORDER,
+            text_color=COLOR_GHOST_TEXT,
         )
         self.save_button.pack(side="left", padx=6)
 
@@ -814,36 +1048,378 @@ class App(ctk.CTk):
             if not self.advanced_frame.winfo_manager():
                 self.advanced_frame.grid()
             self.settings_button.grid()
+            self.advanced_frame.configure(border_color=COLOR_PRIMARY)
         else:
             if self.advanced_frame.winfo_manager():
                 self.advanced_frame.grid_remove()
             self.settings_button.grid_remove()
+            self.advanced_frame.configure(border_color=COLOR_PANEL_BORDER)
         if not initial:
             self._schedule_settings_save()
 
     def on_input_mode_change(self, _value=None):
+        self.input_mode_key = self._mode_key_from_label(
+            self.input_mode.get(), INPUT_MODE_LABELS, INPUT_MODE_URL
+        )
         self._apply_input_mode()
 
     def _apply_input_mode(self, initial: bool = False):
-        mode = self.input_mode.get()
-        if mode == "Paste Configs":
+        mode = self.input_mode_key
+        if mode == INPUT_MODE_PASTE:
             self.url_label.grid_remove()
             self.url_entry.grid_remove()
+            self.url_paste_button.grid_remove()
+            self.url_valid_label.grid_remove()
             if not self.paste_frame.winfo_manager():
                 self.paste_frame.grid()
             self._set_paste_placeholder(only_if_empty=True)
         else:
             self.url_label.grid()
             self.url_entry.grid()
+            self.url_paste_button.grid()
+            self.url_valid_label.grid()
             if self.paste_frame.winfo_manager():
                 self.paste_frame.grid_remove()
         if not initial:
-            self.set_status("Ready")
+            self.set_status(_bi("Ready", "آماده"))
+        self._update_start_state()
+
+    def _mode_key_from_label(self, label: str, mapping: dict, default_key: str):
+        for key, (en_text, fa_text) in mapping.items():
+            if label in (en_text, fa_text):
+                return key
+        return default_key
+
+    def _load_persian_fonts(self):
+        if getattr(self, "_persian_fonts_loaded", False):
+            return
+        font_dir = os.path.join(os.path.dirname(__file__), "FONTS")
+        if os.path.isdir(font_dir):
+            for name in ("Peyda-Regular.ttf", "Peyda-Medium.ttf", "Peyda-Bold.ttf"):
+                path = os.path.join(font_dir, name)
+                if os.path.exists(path):
+                    try:
+                        ctypes.windll.gdi32.AddFontResourceExW(path, 0x10, 0)
+                    except Exception:
+                        pass
+        self._persian_fonts_loaded = True
+
+    def _resolve_persian_families(self):
+        try:
+            families = set(tkfont.families(self))
+        except Exception:
+            families = set()
+        regular = None
+        medium = None
+        bold = None
+        for name in families:
+            lowered = name.lower()
+            if lowered in ("peyda", "peyda regular"):
+                regular = name
+            elif "peyda" in lowered and "medium" in lowered:
+                medium = name
+            elif "peyda" in lowered and "bold" in lowered:
+                bold = name
+        if not regular:
+            for name in families:
+                if name.lower().startswith("peyda"):
+                    regular = name
+                    break
+        regular = regular or "Peyda"
+        medium = medium or regular
+        bold = bold or regular
+        return regular, medium, bold
+
+    def _set_fonts_for_language(self):
+        if CURRENT_LANG == "FA":
+            regular, medium, bold = self._resolve_persian_families()
+            self.font_label.configure(family=medium, size=12, weight="normal")
+            self.font_caption.configure(family=medium, size=11, weight="normal")
+            self.font_data.configure(family=medium, size=12, weight="normal")
+            self.font_title.configure(family=bold, size=14, weight="bold")
+            self.tree_style.configure("Treeview", font=(medium, 10), rowheight=24)
+            self.tree_style.configure("Treeview.Heading", font=(bold, 10, "bold"))
+        else:
+            family = "Segoe UI"
+            self.font_label.configure(family=family, size=12, weight="normal")
+            self.font_caption.configure(family=family, size=11, weight="normal")
+            self.font_data.configure(family=family, size=12, weight="bold")
+            self.font_title.configure(family=family, size=14, weight="bold")
+            self.tree_style.configure("Treeview", font=(family, 10), rowheight=24)
+            self.tree_style.configure("Treeview.Heading", font=(family, 10, "bold"))
+
+    def _apply_fonts_to_widgets(self):
+        for widget in (
+            self.url_label,
+            self.paste_label,
+            self.min_speed_label,
+            self.phase2_label,
+            self.status_label,
+        ):
+            widget.configure(font=self.font_label)
+        for widget in (
+            self.url_valid_label,
+            self.output_help_label,
+            self.advanced_hint,
+        ):
+            widget.configure(font=self.font_caption)
+        for widget in (
+            self.start_button,
+            self.stop_button,
+            self.reset_button,
+            self.settings_button,
+            self.about_button,
+            self.url_paste_button,
+            self.paste_clipboard_button,
+            self.load_paste_button,
+            self.clear_paste_button,
+            self.copy_button,
+            self.save_button,
+        ):
+            widget.configure(font=self.font_label)
+        for widget in (
+            self.url_entry,
+            self.min_speed_entry,
+            self.phase2_entry,
+            self.result_box,
+            self.paste_text,
+        ):
+            widget.configure(font=self.font_label)
+        self.advanced_switch.configure(font=self.font_label)
+        self.input_mode_toggle.configure(font=self.font_label)
+        self.output_toggle.configure(font=self.font_label)
+        self.lang_menu.configure(font=self.font_label)
+        self.output_header_label.configure(font=self.font_title)
+        self.output_count_label.configure(font=self.font_data)
+
+    def _translate_status_text(self, text: str) -> str:
+        if not text:
+            return text
+        mapping = {
+            "Queued": _bi("Queued", "در صف"),
+            "در صف": _bi("Queued", "در صف"),
+            "Testing": _bi("Testing", "در حال تست"),
+            "در حال تست": _bi("Testing", "در حال تست"),
+            "Alive": _bi("Alive", "زنده"),
+            "زنده": _bi("Alive", "زنده"),
+            "Healthy": _bi("Healthy", "سالم"),
+            "سالم": _bi("Healthy", "سالم"),
+            "Unsupported": _bi("Unsupported", "پشتیبانی‌نشده"),
+            "پشتیبانی‌نشده": _bi("Unsupported", "پشتیبانی‌نشده"),
+        }
+        for en_prefix, fa_prefix in (("Dead", "مرده"), ("Unstable", "ناپایدار")):
+            if text.startswith(en_prefix):
+                return _bi(en_prefix + text[len(en_prefix) :], fa_prefix + text[len(en_prefix) :])
+            if text.startswith(fa_prefix):
+                return _bi(en_prefix + text[len(fa_prefix) :], fa_prefix + text[len(fa_prefix) :])
+        return mapping.get(text, text)
+
+    def on_language_change(self, _value=None):
+        global CURRENT_LANG
+        CURRENT_LANG = self.lang_var.get()
+        self._apply_language_ui()
+
+    def _apply_language_ui(self):
+        self._set_fonts_for_language()
+        self._apply_fonts_to_widgets()
+        self.title(_bi("SubCleaner - V2Ray Subscription Refiner", "ساب‌کلینر - پالایش اشتراک V2Ray"))
+        self.input_mode_toggle.configure(
+            values=[
+                _bi(*INPUT_MODE_LABELS[INPUT_MODE_URL]),
+                _bi(*INPUT_MODE_LABELS[INPUT_MODE_PASTE]),
+            ]
+        )
+        self.input_mode.set(_bi(*INPUT_MODE_LABELS[self.input_mode_key]))
+        self.output_toggle.configure(
+            values=[
+                _bi(*OUTPUT_MODE_LABELS[OUTPUT_MODE_PLAIN]),
+                _bi(*OUTPUT_MODE_LABELS[OUTPUT_MODE_B64]),
+            ]
+        )
+        self.output_mode.set(_bi(*OUTPUT_MODE_LABELS[self.output_mode_key]))
+        self.url_label.configure(text=_bi("Subscription URL", "لینک اشتراک"))
+        self.url_paste_button.configure(text=_bi("Paste", "پیست"))
+        self.start_button.configure(
+            text=_bi("Testing...", "در حال تست...") if self.is_running else _bi("Start Test", "شروع تست")
+        )
+        self.stop_button.configure(text=_bi("Stop", "توقف"))
+        self.reset_button.configure(text=_bi("Reset", "ریست"))
+        self.settings_button.configure(text=_bi("Settings", "تنظیمات"))
+        self.about_button.configure(text=_bi("About", "درباره"))
+        self.advanced_switch.configure(text=_bi("Advanced", "پیشرفته"))
+        self.advanced_hint.configure(text=_bi("Tune speed & retries", "تنظیم سرعت و تلاش‌مجدد"))
+        self.paste_label.configure(
+            text=_bi("Paste Configs (one per line)", "پیست کانفیگ‌ها (هر خط یکی)")
+        )
+        self.paste_clipboard_button.configure(text=_bi("Paste from Clipboard", "پیست از کلیپ‌بورد"))
+        self.load_paste_button.configure(text=_bi("Load from File", "بارگذاری فایل"))
+        self.clear_paste_button.configure(text=_bi("Clear", "پاک‌کردن"))
+        self.output_help_label.configure(text="")
+        self.output_count_label.configure(text=self._format_healthy_count(len(self.healthy_configs)))
+        self.output_header_label.configure(
+            text=_bi("Healthy Configs Output", "خروجی کانفیگ‌های سالم")
+        )
+        self.output_toggle.set(_bi(*OUTPUT_MODE_LABELS[self.output_mode_key]))
+        self.on_output_mode_change()
+        self.copy_button.configure(text=_bi("Copy Healthy Sub", "کپی اشتراک سالم"))
+        self.save_button.configure(text=_bi("Save to File", "ذخیره به فایل"))
+        self.tree.heading("quality", text=_bi("Quality", "کیفیت"))
+        self.tree.heading("name", text=_bi("Config Name", "نام کانفیگ"))
+        self.tree.heading("ping", text=_bi("Ping (ms)", "پینگ (ms)"))
+        self.tree.heading("speed", text=_bi("Speed (MB/s)", "سرعت (MB/s)"))
+        self.tree.heading("location", text=_bi("Location", "موقعیت"))
+        self.tree.heading("isp", text=_bi("ISP", "ISP"))
+        self.tree.heading("status", text=_bi("Status", "وضعیت"))
+        self._set_url_validation_state(self.url_valid_state)
+        self._update_min_speed_label()
+        self._update_phase2_label()
+        for item_id in self.tree.get_children(""):
+            values = list(self.tree.item(item_id, "values"))
+            if len(values) >= 7:
+                values[6] = self._translate_status_text(values[6])
+                self.tree.item(item_id, values=values)
+                self._apply_row_tags(item_id, values[0], values[6])
+        self.paste_placeholder = _bi(
+            "Paste vmess://, vless://, trojan://, ss:// (one per line)",
+            "پیست vmess://, vless://, trojan://, ss:// (هر خط یکی)",
+        )
+        if self.paste_is_placeholder:
+            self._set_paste_placeholder()
+        if not self.is_running and self.status_mode == "message":
+            self.set_status(_bi("Ready", "آماده"))
+        self._update_start_state()
+        self._apply_about_language()
+        self._apply_direction(CURRENT_LANG == "FA")
+
+    def _apply_direction(self, rtl: bool):
+        align = "e" if rtl else "w"
+        justify = "right" if rtl else "left"
+        pack_anchor = "e" if rtl else "w"
+
+        # Grid stickiness for key labels
+        for widget in (
+            self.url_label,
+            self.url_valid_label,
+            self.min_speed_label,
+            self.phase2_label,
+            self.advanced_hint,
+        ):
+            try:
+                widget.grid_configure(sticky=align)
+            except Exception:
+                pass
+
+        # Pack anchors
+        for widget in (
+            self.paste_label,
+            self.status_label,
+            self.output_toggle,
+            self.output_help_label,
+        ):
+            try:
+                widget.pack_configure(anchor=pack_anchor)
+            except Exception:
+                pass
+
+        # Label alignment
+        for lbl in (
+            self.url_label,
+            self.url_valid_label,
+            self.paste_label,
+            self.min_speed_label,
+            self.phase2_label,
+            self.status_label,
+            self.output_header_label,
+            self.output_count_label,
+            self.output_help_label,
+            self.advanced_hint,
+        ):
+            try:
+                lbl.configure(anchor=align, justify=justify)
+            except Exception:
+                pass
+
+        # Entries justification
+        for entry in (
+            self.url_entry,
+            self.min_speed_entry,
+            self.phase2_entry,
+        ):
+            try:
+                entry.configure(justify=justify)
+            except Exception:
+                pass
+
+        # Text boxes direction
+        self._apply_text_direction(rtl)
+
+        # Tree headings/columns direction
+        self._apply_tree_direction(rtl)
+
+    def _apply_text_direction(self, rtl: bool):
+        justify = "right" if rtl else "left"
+        for tb in (self.paste_text, self.result_box):
+            try:
+                tb.tag_configure("dir", justify=justify)
+                tb.tag_add("dir", "1.0", "end")
+            except Exception:
+                pass
+
+    def _apply_tree_direction(self, rtl: bool):
+        if rtl:
+            heading_anchor = {
+                "quality": "center",
+                "name": "e",
+                "ping": "e",
+                "speed": "e",
+                "location": "e",
+                "isp": "e",
+                "status": "e",
+            }
+            column_anchor = {
+                "quality": "center",
+                "name": "e",
+                "ping": "e",
+                "speed": "e",
+                "location": "e",
+                "isp": "e",
+                "status": "e",
+            }
+        else:
+            heading_anchor = {
+                "quality": "center",
+                "name": "w",
+                "ping": "center",
+                "speed": "center",
+                "location": "center",
+                "isp": "center",
+                "status": "center",
+            }
+            column_anchor = {
+                "quality": "center",
+                "name": "w",
+                "ping": "center",
+                "speed": "center",
+                "location": "center",
+                "isp": "center",
+                "status": "center",
+            }
+
+        for col, anc in heading_anchor.items():
+            try:
+                self.tree.heading(col, anchor=anc)
+            except Exception:
+                pass
+        for col, anc in column_anchor.items():
+            try:
+                self.tree.column(col, anchor=anc)
+            except Exception:
+                pass
 
     def load_paste_file(self):
         file_path = filedialog.askopenfilename(
-            title="Load Configs",
-            filetypes=[("Text Files", "*.txt"), ("All Files", "*.*")],
+            title=_bi("Load Configs", "بارگذاری کانفیگ‌ها"),
+            filetypes=[(_bi("Text Files", "فایل‌های متنی"), "*.txt"), (_bi("All Files", "همه فایل‌ها"), "*.*")],
         )
         if not file_path:
             return
@@ -851,22 +1427,26 @@ class App(ctk.CTk):
             with open(file_path, "r", encoding="utf-8") as handle:
                 content = handle.read()
         except OSError as exc:
-            messagebox.showerror("Error", f"Failed to read file: {exc}")
+            messagebox.showerror(
+                _bi("Error", "خطا"),
+                _bi(f"Failed to read file: {exc}", f"خواندن فایل ناموفق بود: {exc}"),
+            )
             return
         self._replace_paste_text(content)
 
     def clear_paste_text(self):
         self.paste_text.delete("1.0", "end")
         self._set_paste_placeholder()
+        self._update_start_state()
 
     def paste_from_clipboard(self):
         try:
             content = self.clipboard_get()
         except Exception:
-            messagebox.showerror("Error", "Clipboard is empty.")
+            messagebox.showerror(_bi("Error", "خطا"), _bi("Clipboard is empty.", "کلیپ‌بورد خالی است."))
             return
         if not content.strip():
-            messagebox.showerror("Error", "Clipboard is empty.")
+            messagebox.showerror(_bi("Error", "خطا"), _bi("Clipboard is empty.", "کلیپ‌بورد خالی است."))
             return
         if self.paste_is_placeholder:
             self._replace_paste_text(content)
@@ -880,6 +1460,7 @@ class App(ctk.CTk):
         self.paste_text.delete("1.0", "end")
         self.paste_text.insert("end", content)
         self.paste_is_placeholder = False
+        self._update_start_state()
 
     def _set_paste_placeholder(self, only_if_empty: bool = False):
         if only_if_empty:
@@ -901,9 +1482,33 @@ class App(ctk.CTk):
     def _on_paste_focus_out(self, _event=None):
         if not self.paste_text.get("1.0", "end").strip():
             self._set_paste_placeholder()
+        self._update_start_state()
 
     def _on_paste_key(self, _event=None):
         self._clear_paste_placeholder()
+        self._update_start_state()
+
+    def _on_min_speed_entry_commit(self, _event=None):
+        raw = self.min_speed_entry.get().strip()
+        try:
+            value = float(raw)
+        except ValueError:
+            self._update_min_speed_label()
+            return
+        value = max(0.05, min(20.0, value))
+        self.min_speed_var.set(value)
+        self._update_min_speed_label()
+
+    def _on_phase2_entry_commit(self, _event=None):
+        raw = self.phase2_entry.get().strip()
+        try:
+            value = int(float(raw))
+        except ValueError:
+            self._update_phase2_label()
+            return
+        value = max(1, min(5, value))
+        self.phase2_threads_var.set(value)
+        self._update_phase2_label()
 
     def _get_paste_input(self) -> str:
         if self.paste_is_placeholder:
@@ -911,16 +1516,30 @@ class App(ctk.CTk):
         return self.paste_text.get("1.0", "end").strip()
 
     def on_output_mode_change(self, _value=None):
-        if self.output_mode.get() == "Plain List":
-            help_text = "Plain List: Copy/paste into your client"
+        self.output_mode_key = self._mode_key_from_label(
+            self.output_mode.get(), OUTPUT_MODE_LABELS, OUTPUT_MODE_PLAIN
+        )
+        if self.output_mode_key == OUTPUT_MODE_PLAIN:
+            help_text = _bi(
+                "Plain List: Copy/paste into your client",
+                "لیست ساده: در کلاینت خود کپی/پیست کنید",
+            )
         else:
-            help_text = "Base64: Use as a subscription payload"
+            help_text = _bi(
+                "Base64: Use as a subscription payload",
+                "Base64: به‌عنوان محتوای اشتراک استفاده شود",
+            )
         self.output_help_label.configure(text=help_text)
         self.refresh_output()
 
     def _show_output_placeholder(self):
+        if hasattr(self, "output_count_label"):
+            self.output_count_label.configure(text=self._format_healthy_count(0))
         self._set_output_content(
-            "Healthy configs will appear here after testing.",
+            _bi(
+                "Healthy configs will appear here after testing.",
+                "کانفیگ‌های سالم بعد از تست اینجا نمایش داده می‌شوند.",
+            ),
             is_placeholder=True,
         )
 
@@ -936,10 +1555,21 @@ class App(ctk.CTk):
         self.copy_button.configure(state=state)
         self.save_button.configure(state=state)
 
+    def _format_healthy_count(self, count: int) -> str:
+        return _bi(
+            f"{count} Healthy Configs Found",
+            f"{count} کانفیگ سالم پیدا شد",
+        )
+
     def _normalize_paste_text(self, text: str) -> str:
         raw = (text or "").strip()
         if not raw:
-            raise ValueError("Please paste one or more config links.")
+            raise ValueError(
+                _bi(
+                    "Please paste one or more config links.",
+                    "لطفاً یک یا چند لینک کانفیگ پیست کنید.",
+                )
+            )
         try:
             decoded = _b64_decode(raw).decode("utf-8", errors="ignore").strip()
         except Exception:
@@ -958,6 +1588,71 @@ class App(ctk.CTk):
             seen.add(item)
             lines.append(item)
         return "\n".join(lines)
+
+    def _is_valid_url(self, text: str) -> bool:
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        return bool(parsed.netloc)
+
+    def _set_url_validation_state(self, state: str):
+        self.url_valid_state = state
+        if state == "valid":
+            self.url_valid_label.configure(
+                text=_bi("Valid", "معتبر"), text_color=COLOR_STATUS_SUCCESS
+            )
+            self.url_entry.configure(border_color=COLOR_INPUT_VALID)
+        elif state == "invalid":
+            self.url_valid_label.configure(
+                text=_bi("Invalid URL", "لینک نامعتبر"),
+                text_color=COLOR_STATUS_ERROR,
+            )
+            self.url_entry.configure(border_color=COLOR_INPUT_INVALID)
+        else:
+            self.url_valid_label.configure(text="", text_color=COLOR_STATUS_MUTED)
+            self.url_entry.configure(border_color=COLOR_PANEL_BORDER)
+
+    def _update_start_state(self, _event=None):
+        if self.is_running:
+            self.start_button.configure(state="disabled")
+            return
+        mode = self.input_mode_key
+        can_start = False
+        if mode == INPUT_MODE_PASTE:
+            self._set_url_validation_state("neutral")
+            can_start = bool(self._get_paste_input())
+        else:
+            text = self.url_entry.get().strip()
+            if not text:
+                self._set_url_validation_state("neutral")
+                can_start = False
+            else:
+                is_valid = self._is_valid_url(text)
+                self._set_url_validation_state("valid" if is_valid else "invalid")
+                can_start = is_valid
+        self.start_button.configure(state="normal" if can_start else "disabled")
+
+    def paste_url_from_clipboard(self):
+        try:
+            content = self.clipboard_get()
+        except Exception:
+            messagebox.showerror(_bi("Error", "خطا"), _bi("Clipboard is empty.", "کلیپ‌بورد خالی است."))
+            return
+        if not content.strip():
+            messagebox.showerror(_bi("Error", "خطا"), _bi("Clipboard is empty.", "کلیپ‌بورد خالی است."))
+            return
+        self.url_entry.delete(0, "end")
+        self.url_entry.insert(0, content.strip())
+        self._update_start_state()
+
+    def _flash_output_panel(self):
+        if not hasattr(self, "result_frame"):
+            return
+        self.result_frame.configure(fg_color="#162032")
+        self.after(220, lambda: self.result_frame.configure(fg_color=COLOR_PANEL_BG))
 
     def _set_row_config(self, item_id: str, raw: str):
         with self.row_map_lock:
@@ -1007,9 +1702,12 @@ class App(ctk.CTk):
             self.ui_queue.put(("set_status", text))
 
     def show_success_summary(self, total: int, healthy: int):
-        message = f"Finished: from {total} configs, {healthy} healthy."
+        message = _bi(
+            f"Finished: from {total} configs, {healthy} healthy.",
+            f"تمام شد: از {total} کانفیگ، {healthy} سالم.",
+        )
         if threading.current_thread() is threading.main_thread():
-            messagebox.showinfo("Finished", message)
+            messagebox.showinfo(_bi("Finished", "اتمام"), message)
         else:
             self.ui_queue.put(("success_summary", message))
 
@@ -1031,12 +1729,18 @@ class App(ctk.CTk):
             total = counts["last_total"]
             tested = counts["phase1_tested"]
             alive = counts["phase1_alive"]
-            text = f"Phase 1: Checking connectivity ({tested}/{total}) | Alive: {alive}"
+            text = _bi(
+                f"Phase 1: Checking connectivity ({tested}/{total}) | Alive: {alive}",
+                f"فاز ۱: بررسی اتصال ({tested}/{total}) | زنده: {alive}",
+            )
         elif counts["last_phase"] == "phase2":
             total = counts["last_total"]
             tested = counts["phase2_tested"]
             healthy = counts["phase2_healthy"]
-            text = f"Phase 2: Testing speed ({tested}/{total}) | Healthy: {healthy}"
+            text = _bi(
+                f"Phase 2: Testing speed ({tested}/{total}) | Healthy: {healthy}",
+                f"فاز ۲: تست سرعت ({tested}/{total}) | سالم: {healthy}",
+            )
         else:
             return
         self.status_label.configure(text=text)
@@ -1050,27 +1754,34 @@ class App(ctk.CTk):
     def _set_running_state_ui(self, is_running: bool):
         self.is_running = is_running
         if is_running:
+            self.start_button.configure(text=_bi("Testing...", "در حال تست..."))
             self.start_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
             self.advanced_switch.configure(state="disabled")
             self.url_entry.configure(state="disabled")
+            self.url_paste_button.configure(state="disabled")
             self.settings_button.configure(state="disabled")
             self.input_mode_toggle.configure(state="disabled")
+            self.lang_menu.configure(state="disabled")
             self.paste_text.configure(state="disabled")
             self.load_paste_button.configure(state="disabled")
             self.clear_paste_button.configure(state="disabled")
             self.paste_clipboard_button.configure(state="disabled")
         else:
+            self.start_button.configure(text=_bi("Start Test", "شروع تست"))
             self.start_button.configure(state="normal")
             self.stop_button.configure(state="disabled")
             self.advanced_switch.configure(state="normal")
             self.url_entry.configure(state="normal")
+            self.url_paste_button.configure(state="normal")
             self.settings_button.configure(state="normal")
             self.input_mode_toggle.configure(state="normal")
+            self.lang_menu.configure(state="normal")
             self.paste_text.configure(state="normal")
             self.load_paste_button.configure(state="normal")
             self.clear_paste_button.configure(state="normal")
             self.paste_clipboard_button.configure(state="normal")
+            self._update_start_state()
 
     def update_progress(self, phase: str, done: int, total: int):
         self.ui_queue.put(
@@ -1101,11 +1812,14 @@ class App(ctk.CTk):
         self._refresh_status_label()
 
     def add_result_row(self, config: dict) -> str:
-        return self.tree.insert(
+        status_text = _bi("Queued", "در صف")
+        item_id = self.tree.insert(
             "",
             "end",
-            values=("-", config["name"], "-", "-", "-", "-", "Queued"),
+            values=("-", config["name"], "-", "-", "-", "-", status_text),
         )
+        self._apply_row_tags(item_id, quality=None, status=status_text)
+        return item_id
 
     def sort_tree(self, col: str):
         reverse = self.sort_state.get(col, False)
@@ -1145,6 +1859,28 @@ class App(ctk.CTk):
             return float(cleaned)
         except ValueError:
             return -1.0
+
+    def _apply_row_tags(self, item_id, quality, status):
+        tags = []
+        if quality:
+            if str(quality).strip() == "A":
+                tags.append("quality_a")
+            elif str(quality).strip() == "B":
+                tags.append("quality_b")
+            elif str(quality).strip() == "C":
+                tags.append("quality_c")
+        status_text = str(status or "").lower()
+        if status_text.startswith("alive") or status_text.startswith("healthy"):
+            tags.append("status_alive")
+        elif status_text.startswith("testing"):
+            tags.append("status_testing")
+        elif status_text.startswith("queued"):
+            tags.append("status_queued")
+        elif status_text.startswith("unstable"):
+            tags.append("status_testing")
+        elif status_text.startswith("dead") or status_text.startswith("unsupported"):
+            tags.append("status_dead")
+        self.tree.item(item_id, tags=tuple(tags))
 
     def _is_dns_error(self, exc: Exception) -> bool:
         cause = getattr(exc, "__cause__", None)
@@ -1404,46 +2140,97 @@ class App(ctk.CTk):
         speed = float(self.min_speed_var.get())
         if speed < 1.0:
             kbps = speed * 1024
-            self.min_speed_label.configure(text=f"Minimum Speed: {kbps:.0f} KB/s")
+            self.min_speed_label.configure(
+                text=_bi(
+                    f"Minimum Speed: {kbps:.0f} KB/s",
+                    f"حداقل سرعت: {kbps:.0f} KB/s",
+                )
+            )
         else:
-            self.min_speed_label.configure(text=f"Minimum Speed: {speed:.2f} MB/s")
+            self.min_speed_label.configure(
+                text=_bi(
+                    f"Minimum Speed: {speed:.2f} MB/s",
+                    f"حداقل سرعت: {speed:.2f} MB/s",
+                )
+            )
+        if hasattr(self, "min_speed_entry"):
+            self.min_speed_entry.delete(0, "end")
+            self.min_speed_entry.insert(0, f"{speed:.2f}")
         self._schedule_settings_save()
 
     def _update_phase2_label(self, value=None):
         threads = int(round(self.phase2_threads_var.get()))
         self.phase2_threads_var.set(threads)
-        self.phase2_label.configure(text=f"Speed Test Concurrency: {threads}")
+        self.phase2_label.configure(
+            text=_bi(
+                f"Speed Test Concurrency: {threads}",
+                f"همزمانی تست سرعت: {threads}",
+            )
+        )
+        if hasattr(self, "phase2_entry"):
+            self.phase2_entry.delete(0, "end")
+            self.phase2_entry.insert(0, str(threads))
         self._schedule_settings_save()
 
     def open_settings(self):
         window = ctk.CTkToplevel(self)
-        window.title("SubCleaner - Settings")
+        window.title(_bi("SubCleaner - Settings", "ساب‌کلینر - تنظیمات"))
         window.geometry("460x520")
         window.grab_set()
 
         fields = [
-            ("Connectivity Timeout (s)", str(self.ping_timeout)),
-            ("Speed Test Timeout (s)", str(self.download_timeout)),
-            ("Phase 1 Threads", str(self.phase1_threads)),
-            ("Connectivity URL", self.test_url),
-            ("Connectivity Fallback URL", self.fallback_url),
-            ("Connectivity Retries", str(self.connectivity_retries)),
-            ("Retry Delay (ms)", str(self.retry_delay_ms)),
-            ("Speed Warmup Size (KB)", str(self.speed_warmup_kb)),
+            (
+                "Connectivity Timeout (s)",
+                _bi("Connectivity Timeout (s)", "مهلت اتصال (ثانیه)"),
+                str(self.ping_timeout),
+            ),
+            (
+                "Speed Test Timeout (s)",
+                _bi("Speed Test Timeout (s)", "مهلت تست سرعت (ثانیه)"),
+                str(self.download_timeout),
+            ),
+            (
+                "Phase 1 Threads",
+                _bi("Phase 1 Threads", "تعداد ترد فاز ۱"),
+                str(self.phase1_threads),
+            ),
+            ("Connectivity URL", _bi("Connectivity URL", "آدرس اتصال"), self.test_url),
+            (
+                "Connectivity Fallback URL",
+                _bi("Connectivity Fallback URL", "آدرس جایگزین اتصال"),
+                self.fallback_url,
+            ),
+            (
+                "Connectivity Retries",
+                _bi("Connectivity Retries", "تلاش مجدد اتصال"),
+                str(self.connectivity_retries),
+            ),
+            (
+                "Retry Delay (ms)",
+                _bi("Retry Delay (ms)", "تاخیر تلاش مجدد (میلی‌ثانیه)"),
+                str(self.retry_delay_ms),
+            ),
+            (
+                "Speed Warmup Size (KB)",
+                _bi("Speed Warmup Size (KB)", "حجم گرم‌کردن سرعت (KB)"),
+                str(self.speed_warmup_kb),
+            ),
         ]
 
         entries = {}
-        for idx, (label, value) in enumerate(fields):
-            ctk.CTkLabel(window, text=label).grid(row=idx, column=0, sticky="w", padx=12, pady=8)
+        for idx, (key, label, value) in enumerate(fields):
+            ctk.CTkLabel(window, text=label).grid(
+                row=idx, column=0, sticky="w", padx=12, pady=8
+            )
             entry = ctk.CTkEntry(window, width=220)
             entry.insert(0, value)
             entry.grid(row=idx, column=1, sticky="we", padx=12, pady=8)
-            entries[label] = entry
+            entries[key] = entry
 
         current_row = len(fields)
         window.columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(window, text="Fail Policy").grid(
+        ctk.CTkLabel(window, text=_bi("Fail Policy", "سیاست خطا")).grid(
             row=current_row, column=0, sticky="w", padx=12, pady=8
         )
         fail_menu = ctk.CTkOptionMenu(
@@ -1456,7 +2243,9 @@ class App(ctk.CTk):
         current_row += 1
 
         keep_check = ctk.CTkCheckBox(
-            window, text="Keep Unstable Configs", variable=self.keep_unstable_var
+            window,
+            text=_bi("Keep Unstable Configs", "نگه داشتن کانفیگ‌های ناپایدار"),
+            variable=self.keep_unstable_var,
         )
         keep_check.grid(row=current_row, column=0, columnspan=2, sticky="w", padx=12, pady=8)
         current_row += 1
@@ -1476,7 +2265,10 @@ class App(ctk.CTk):
                 if connectivity_retries < 0 or retry_delay_ms < 0 or speed_warmup_kb < 0:
                     raise ValueError
             except ValueError:
-                messagebox.showerror("Error", "Please enter valid positive numbers.")
+                messagebox.showerror(
+                    _bi("Error", "خطا"),
+                    _bi("Please enter valid positive numbers.", "لطفاً اعداد معتبر و مثبت وارد کنید."),
+                )
                 return
 
             self.ping_timeout = ping_timeout
@@ -1492,11 +2284,305 @@ class App(ctk.CTk):
 
         button_frame = ctk.CTkFrame(window)
         button_frame.grid(row=current_row, column=0, columnspan=2, pady=12)
-        ctk.CTkButton(button_frame, text="Save", command=save_settings).pack(side="left", padx=8)
-        ctk.CTkButton(button_frame, text="Cancel", command=window.destroy).pack(side="left", padx=8)
+        ctk.CTkButton(button_frame, text=_bi("Save", "ذخیره"), command=save_settings).pack(
+            side="left", padx=8
+        )
+        ctk.CTkButton(button_frame, text=_bi("Cancel", "انصراف"), command=window.destroy).pack(
+            side="left", padx=8
+        )
 
     def open_about(self):
         AboutWindow(self)
+
+    def _show_about_overlay(self):
+        if self.about_visible:
+            return
+        if not self.about_overlay:
+            self._build_about_overlay()
+        self.update_idletasks()
+        width = max(self.winfo_width(), 800)
+        height = max(self.winfo_height(), 600)
+        self.about_overlay.configure(width=width, height=height)
+        self.about_overlay.place(x=width, y=0)
+        self.about_visible = True
+        self._animate_about_overlay(start=width, end=0, step=-max(24, width // 24))
+
+    def _hide_about_overlay(self):
+        if not self.about_visible or not self.about_overlay:
+            return
+        width = max(self.winfo_width(), 800)
+        self._animate_about_overlay(start=0, end=width, step=max(24, width // 24), hide_on_end=True)
+
+    def _animate_about_overlay(self, start: int, end: int, step: int, hide_on_end: bool = False):
+        if not self.about_overlay:
+            return
+        direction = 1 if step > 0 else -1
+        x = start
+
+        def _tick():
+            nonlocal x
+            done = (direction > 0 and x >= end) or (direction < 0 and x <= end)
+            if done:
+                self.about_overlay.place_configure(x=end)
+                if hide_on_end:
+                    self.about_overlay.place_forget()
+                    self.about_visible = False
+                return
+            self.about_overlay.place_configure(x=x)
+            x += step
+            self.after(12, _tick)
+
+        _tick()
+
+    def _build_about_overlay(self):
+        self.about_overlay = ctk.CTkFrame(
+            self,
+            fg_color="#0F172A",
+            corner_radius=0,
+            width=max(self.winfo_width(), 800),
+            height=max(self.winfo_height(), 600),
+        )
+        self.about_overlay.bind("<Escape>", lambda _e: self._hide_about_overlay())
+
+        top_bar = ctk.CTkFrame(self.about_overlay, fg_color="#0B1220", height=48)
+        top_bar.pack(fill="x")
+        self.about_back_button = ctk.CTkButton(
+            top_bar,
+            text=_bi("Back", "بازگشت"),
+            command=self._hide_about_overlay,
+            fg_color="transparent",
+            hover_color=COLOR_PANEL_BORDER,
+            border_width=1,
+            border_color=COLOR_GHOST_BORDER,
+            text_color=COLOR_GHOST_TEXT,
+            width=80,
+        )
+        self.about_back_button.pack(side="left", padx=12, pady=8)
+
+        content = ctk.CTkScrollableFrame(self.about_overlay, fg_color="transparent")
+        content.pack(fill="both", expand=True, padx=24, pady=16)
+
+        self.about_title = ctk.CTkLabel(
+            content,
+            text=_bi(
+                "SubCleaner | Smart V2Ray Subscription Refiner",
+                "SubCleaner | پالایشگر هوشمند اشتراک‌های V2Ray",
+            ),
+            font=self.font_title,
+            text_color=COLOR_PRIMARY,
+        )
+        self.about_title.pack(anchor="center", pady=(4, 6))
+
+        self.about_version = ctk.CTkLabel(
+            content,
+            text=_bi("Version: 1.0.0", "نسخه: 1.0.0"),
+            font=self.font_label,
+        )
+        self.about_version.pack(anchor="center")
+
+        self.about_dev = ctk.CTkLabel(
+            content,
+            text=_bi("Developer: [Your Name/ID]", "توسعه‌دهنده: [نام یا آیدی شما]"),
+            font=self.font_label,
+        )
+        self.about_dev.pack(anchor="center", pady=(0, 10))
+
+        self.about_update_btn = ctk.CTkButton(
+            content,
+            text=_bi("Check for Updates", "بررسی بروزرسانی"),
+            fg_color=COLOR_PRIMARY,
+            hover_color=COLOR_PRIMARY_HOVER,
+            width=180,
+        )
+        self.about_update_btn.pack(anchor="center", pady=(0, 12))
+
+        social_frame = ctk.CTkFrame(content, fg_color="transparent")
+        social_frame.pack(anchor="center", pady=(0, 12))
+        self.about_telegram = ctk.CTkButton(
+            social_frame,
+            text="Telegram",
+            width=110,
+            fg_color="#229ED9",
+            hover_color="#1D8ABF",
+            command=lambda: webbrowser.open("https://t.me/mhmd_seraj"),
+        )
+        self.about_telegram.pack(side="left", padx=6)
+        self.about_github = ctk.CTkButton(
+            social_frame,
+            text="GitHub",
+            width=110,
+            fg_color="#111827",
+            hover_color="#0B1220",
+            command=lambda: webbrowser.open("https://github.com/vidson313"),
+        )
+        self.about_github.pack(side="left", padx=6)
+        self.about_instagram = ctk.CTkButton(
+            social_frame,
+            text="Instagram",
+            width=110,
+            fg_color="#E1306C",
+            hover_color="#C6285C",
+            command=lambda: webbrowser.open("https://instagram.com/mhmd_seraj"),
+        )
+        self.about_instagram.pack(side="left", padx=6)
+
+        features_box = ctk.CTkFrame(
+            content,
+            fg_color="#0B1220",
+            border_width=1,
+            border_color=COLOR_PANEL_BORDER,
+        )
+        features_box.pack(fill="x", pady=(8, 12))
+        self.about_features_title = ctk.CTkLabel(
+            features_box,
+            text=_bi("Key Features", "قابلیت‌های کلیدی"),
+            font=self.font_title,
+        )
+        self.about_features_title.pack(anchor="w", padx=12, pady=(8, 4))
+        self.about_features_text = ctk.CTkLabel(
+            features_box,
+            text=_bi(
+                "• Real-time Speed & Ping Test (Xray-core)\n"
+                "• Service Access Check (YouTube, ChatGPT)\n"
+                "• Smart Deduplication (IP/Port)\n"
+                "• Quality-based Filtering\n"
+                "• Standard Output (Plain Text / Base64)",
+                "• تست سرعت و پینگ واقعی (هسته Xray)\n"
+                "• بررسی دسترسی سرویس‌ها (YouTube, ChatGPT)\n"
+                "• حذف هوشمند تکراری‌ها (IP/Port)\n"
+                "• فیلتر بر اساس کیفیت\n"
+                "• خروجی استاندارد (Plain Text / Base64)",
+            ),
+            font=self.font_label,
+            justify="left",
+        )
+        self.about_features_text.pack(anchor="w", padx=12, pady=(0, 10))
+
+        support_box = ctk.CTkFrame(
+            content,
+            fg_color="#0B1220",
+            border_width=1,
+            border_color=COLOR_PANEL_BORDER,
+        )
+        support_box.pack(fill="x", pady=(0, 12))
+        self.about_support_title = ctk.CTkLabel(
+            support_box,
+            text=_bi("Support the Developer", "حمایت از توسعه‌دهنده"),
+            font=self.font_title,
+            text_color=COLOR_DANGER,
+        )
+        self.about_support_title.pack(anchor="center", padx=12, pady=(8, 4))
+        self.about_support_text = ctk.CTkLabel(
+            support_box,
+            text=_bi(
+                "If you want future updates, please consider supporting the developer.",
+                "اگر می‌خواهید توسعه ادامه پیدا کند، لطفاً از توسعه‌دهنده حمایت کنید.",
+            ),
+            font=self.font_label,
+            justify="center",
+        )
+        self.about_support_text.pack(anchor="center", padx=12, pady=(0, 8))
+
+        payment_btn = ctk.CTkButton(
+            support_box,
+            text=_bi("Secure Online Payment (Gateway)", "پرداخت آنلاین امن (درگاه)"),
+            fg_color="#16A34A",
+            hover_color="#15803D",
+        )
+        payment_btn.pack(fill="x", padx=12, pady=(0, 8))
+
+        wallet_row = ctk.CTkFrame(support_box, fg_color="transparent")
+        wallet_row.pack(fill="x", padx=12, pady=(0, 12))
+        self.about_wallet_entry = ctk.CTkEntry(wallet_row)
+        self.about_wallet_entry.insert(0, "USDT-TRC20 Address: Txxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        self.about_wallet_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.about_wallet_copy = ctk.CTkButton(
+            wallet_row,
+            text=_bi("Copy", "کپی"),
+            width=80,
+            command=lambda: self._copy_wallet_address(),
+        )
+        self.about_wallet_copy.pack(side="left")
+
+        qr_frame = ctk.CTkFrame(support_box, fg_color="transparent")
+        qr_frame.pack(fill="x", padx=12, pady=(0, 12))
+        self.about_qr_placeholder = ctk.CTkLabel(
+            qr_frame,
+            text=_bi("QR Code", "کد QR"),
+            width=120,
+            height=120,
+            fg_color="#111827",
+            corner_radius=8,
+        )
+        self.about_qr_placeholder.pack(side="right")
+
+        self._apply_about_language()
+
+    def _on_root_resize(self, _event=None):
+        if not self.about_overlay:
+            return
+        width = max(self.winfo_width(), 800)
+        height = max(self.winfo_height(), 600)
+        self.about_overlay.configure(width=width, height=height)
+        if self.about_visible:
+            self.about_overlay.place_configure(x=0, y=0)
+
+    def _copy_wallet_address(self):
+        address = self.about_wallet_entry.get().strip()
+        if not address:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(address)
+        self.set_status(_bi("Payment address copied.", "آدرس پرداخت کپی شد."))
+
+    def _apply_about_language(self):
+        if not self.about_overlay:
+            return
+        self.about_back_button.configure(text=_bi("Back", "بازگشت"))
+        self.about_title.configure(
+            text=_bi(
+                "SubCleaner | Smart V2Ray Subscription Refiner",
+                "SubCleaner | پالایشگر هوشمند اشتراک‌های V2Ray",
+            )
+        )
+        self.about_version.configure(text=_bi("Version: 1.0.0", "نسخه: 1.0.0"))
+        self.about_dev.configure(text=_bi("Developer: [Your Name/ID]", "توسعه‌دهنده: [نام یا آیدی شما]"))
+        self.about_update_btn.configure(text=_bi("Check for Updates", "بررسی بروزرسانی"))
+        self.about_features_title.configure(text=_bi("Key Features", "قابلیت‌های کلیدی"))
+        self.about_features_text.configure(
+            text=_bi(
+                "• Real-time Speed & Ping Test (Xray-core)\n"
+                "• Service Access Check (YouTube, ChatGPT)\n"
+                "• Smart Deduplication (IP/Port)\n"
+                "• Quality-based Filtering\n"
+                "• Standard Output (Plain Text / Base64)",
+                "• تست سرعت و پینگ واقعی (هسته Xray)\n"
+                "• بررسی دسترسی سرویس‌ها (YouTube, ChatGPT)\n"
+                "• حذف هوشمند تکراری‌ها (IP/Port)\n"
+                "• فیلتر بر اساس کیفیت\n"
+                "• خروجی استاندارد (Plain Text / Base64)",
+            )
+        )
+        self.about_support_title.configure(text=_bi("Support the Developer", "حمایت از توسعه‌دهنده"))
+        self.about_support_text.configure(
+            text=_bi(
+                "If you want future updates, please consider supporting the developer.",
+                "اگر می‌خواهید توسعه ادامه پیدا کند، لطفاً از توسعه‌دهنده حمایت کنید.",
+            )
+        )
+        self.about_wallet_copy.configure(text=_bi("Copy", "کپی"))
+        self.about_qr_placeholder.configure(text=_bi("QR Code", "کد QR"))
+        self.about_title.configure(font=self.font_title)
+        self.about_version.configure(font=self.font_label)
+        self.about_dev.configure(font=self.font_label)
+        self.about_update_btn.configure(font=self.font_label)
+        self.about_features_title.configure(font=self.font_title)
+        self.about_features_text.configure(font=self.font_label)
+        self.about_support_title.configure(font=self.font_title)
+        self.about_support_text.configure(font=self.font_label)
+        self.about_wallet_entry.configure(font=self.font_label)
+        self.about_wallet_copy.configure(font=self.font_label)
+        self.about_qr_placeholder.configure(font=self.font_label)
 
     def process_ui_queue(self):
         try:
@@ -1521,6 +2607,7 @@ class App(ctk.CTk):
                 elif action == "healthy":
                     self.healthy_configs = payload
                     self.refresh_output()
+                    self._flash_output_panel()
                 elif action == "set_status":
                     self._set_status_ui(payload)
                 elif action == "set_running_state":
@@ -1528,9 +2615,9 @@ class App(ctk.CTk):
                 elif action == "refresh_status":
                     self._refresh_status_label()
                 elif action == "success_summary":
-                    messagebox.showinfo("Finished", payload)
+                    messagebox.showinfo(_bi("Finished", "اتمام"), payload)
                 elif action == "error":
-                    messagebox.showerror("Error", payload)
+                    messagebox.showerror(_bi("Error", "خطا"), payload)
         except queue.Empty:
             pass
 
@@ -1560,22 +2647,20 @@ class App(ctk.CTk):
         if status is not None:
             values[6] = status
         self.tree.item(item_id, values=values)
-        if quality:
-            tag = None
-            if quality == "A":
-                tag = "quality_a"
-            elif quality == "B":
-                tag = "quality_b"
-            elif quality == "C":
-                tag = "quality_c"
-            self.tree.item(item_id, tags=(tag,) if tag else ())
+        current_quality = quality if quality is not None else values[0]
+        current_status = status if status is not None else values[6]
+        self._apply_row_tags(item_id, current_quality, current_status)
 
     def refresh_output(self):
         if not self.healthy_configs:
             self._show_output_placeholder()
             return
+        if hasattr(self, "output_count_label"):
+            self.output_count_label.configure(
+                text=self._format_healthy_count(len(self.healthy_configs))
+            )
         data = "\n".join(self.healthy_configs)
-        if self.output_mode.get() == "Plain List":
+        if self.output_mode_key == OUTPUT_MODE_PLAIN:
             output = data
         else:
             output = base64.b64encode(data.encode("utf-8")).decode("utf-8")
@@ -1586,24 +2671,45 @@ class App(ctk.CTk):
             return
 
         if not os.path.exists(XRAY_PATH):
-            messagebox.showerror("Error", "xray.exe not found in the app folder.")
+            messagebox.showerror(
+                _bi("Error", "خطا"),
+                _bi("xray.exe not found in the app folder.", "فایل xray.exe در پوشه برنامه پیدا نشد."),
+            )
             return
 
         min_speed = float(self.min_speed_var.get())
         if min_speed <= 0:
-            messagebox.showerror("Error", "Minimum speed must be positive.")
+            messagebox.showerror(
+                _bi("Error", "خطا"),
+                _bi("Minimum speed must be positive.", "حداقل سرعت باید مقدار مثبت باشد."),
+            )
             return
 
-        mode = self.input_mode.get()
-        if mode == "Paste Configs":
+        mode = self.input_mode_key
+        if mode == INPUT_MODE_PASTE:
             source = self._get_paste_input()
             if not source:
-                messagebox.showerror("Error", "Please paste at least one config link.")
+                messagebox.showerror(
+                    _bi("Error", "خطا"),
+                    _bi(
+                        "Please paste at least one config link.",
+                        "لطفاً حداقل یک لینک کانفیگ پیست کنید.",
+                    ),
+                )
                 return
         else:
             source = self.url_entry.get().strip()
             if not source:
-                messagebox.showerror("Error", "Please enter a subscription URL.")
+                messagebox.showerror(
+                    _bi("Error", "خطا"),
+                    _bi("Please enter a subscription URL.", "لطفاً لینک اشتراک را وارد کنید."),
+                )
+                return
+            if not self._is_valid_url(source):
+                messagebox.showerror(
+                    _bi("Error", "خطا"),
+                    _bi("Invalid subscription URL.", "لینک اشتراک نامعتبر است."),
+                )
                 return
 
         self.stop_event.clear()
@@ -1611,7 +2717,7 @@ class App(ctk.CTk):
         self.set_running_state(True)
         self._terminate_active_processes()
         self.progress.set(0)
-        self.set_status("Starting...")
+        self.set_status(_bi("Starting...", "در حال شروع..."))
         self.tree.delete(*self.tree.get_children())
         with self.row_map_lock:
             self.row_config_map.clear()
@@ -1626,7 +2732,7 @@ class App(ctk.CTk):
     def stop_tests(self):
         self.stop_event.set()
         self.stop_button.configure(state="disabled")
-        self.set_status("Stopping...")
+        self.set_status(_bi("Stopping...", "در حال توقف..."))
         self._terminate_active_processes()
 
     def reset_app(self):
@@ -1635,10 +2741,13 @@ class App(ctk.CTk):
         self._terminate_active_processes()
         thread_alive = self._stop_worker_thread()
         self._clear_ui_queue()
-        status_text = "Ready"
+        status_text = _bi("Ready", "آماده")
         if thread_alive:
             # Keep stop flag raised if background thread is still winding down.
-            status_text = "Stopping... please wait a moment, then retry reset."
+            status_text = _bi(
+                "Stopping... please wait a moment, then retry reset.",
+                "در حال توقف... کمی صبر کنید و دوباره ریست کنید.",
+            )
         else:
             self.stop_event.clear()
         self._reset_counters()
@@ -1653,22 +2762,30 @@ class App(ctk.CTk):
         self.set_running_state(False)
 
     def run_pipeline(self, source: str, min_speed: float, mode: str):
-        if mode == "Paste Configs":
-            self.set_status("Reading pasted configs...")
+        if mode == INPUT_MODE_PASTE:
+            self.set_status(_bi("Reading pasted configs...", "در حال خواندن کانفیگ‌های پیست‌شده..."))
             try:
                 decoded = self._normalize_paste_text(source)
             except ValueError as exc:
                 self.ui_queue.put(("error", str(exc)))
-                self.set_status("Ready")
+                self.set_status(_bi("Ready", "آماده"))
                 self._finish()
                 return
         else:
-            self.set_status("Downloading subscription...")
+            self.set_status(_bi("Downloading subscription...", "در حال دانلود اشتراک..."))
             try:
                 response_text = download_subscription(source)
             except Exception as exc:
-                self.ui_queue.put(("error", f"Failed to download subscription: {exc}"))
-                self.set_status("Ready")
+                self.ui_queue.put(
+                    (
+                        "error",
+                        _bi(
+                            f"Failed to download subscription: {exc}",
+                            f"دانلود اشتراک ناموفق بود: {exc}",
+                        ),
+                    )
+                )
+                self.set_status(_bi("Ready", "آماده"))
                 self._finish()
                 return
 
@@ -1676,15 +2793,23 @@ class App(ctk.CTk):
                 decoded = decode_subscription(response_text)
             except ValueError as exc:
                 self.ui_queue.put(("error", str(exc)))
-                self.set_status("Ready")
+                self.set_status(_bi("Ready", "آماده"))
                 self._finish()
                 return
 
         decoded = self._dedupe_text_lines(decoded)
         configs = parse_subscription(decoded)
         if not configs:
-            self.ui_queue.put(("error", "No valid configs found in subscription."))
-            self.set_status("Ready")
+            self.ui_queue.put(
+                (
+                    "error",
+                    _bi(
+                        "No valid configs found in subscription.",
+                        "کانفیگ معتبری در اشتراک پیدا نشد.",
+                    ),
+                )
+            )
+            self.set_status(_bi("Ready", "آماده"))
             self._finish()
             return
 
@@ -1716,7 +2841,7 @@ class App(ctk.CTk):
                             "update_row",
                             {
                                 "item_id": rows[config["id"]],
-                                "status": "Unsupported",
+                                "status": _bi("Unsupported", "پشتیبانی‌نشده"),
                             },
                         )
                     )
@@ -1740,7 +2865,7 @@ class App(ctk.CTk):
                     phase2_candidates.append(result)
 
         if self.stop_event.is_set():
-            self.set_status("Stopped by user")
+            self.set_status(_bi("Stopped by user", "توقف توسط کاربر"))
             self._finish()
             return
 
@@ -1751,8 +2876,12 @@ class App(ctk.CTk):
             self.set_progress_value(1.0)
             counts = self._get_counts_snapshot()
             self.set_status(
-                f"Completed: Total {counts['total_count']} | Alive {counts['phase1_alive']} | "
-                f"Healthy {counts['phase2_healthy']}"
+                _bi(
+                    f"Completed: Total {counts['total_count']} | Alive {counts['phase1_alive']} | "
+                    f"Healthy {counts['phase2_healthy']}",
+                    f"تکمیل: کل {counts['total_count']} | زنده {counts['phase1_alive']} | "
+                    f"سالم {counts['phase2_healthy']}",
+                )
             )
             self.ui_queue.put(("healthy", []))
             self.show_success_summary(counts["total_count"], counts["phase2_healthy"])
@@ -1789,7 +2918,7 @@ class App(ctk.CTk):
                 self.update_progress("phase2", phase2_done, phase2_total)
 
         if self.stop_event.is_set():
-            self.set_status("Stopped by user")
+            self.set_status(_bi("Stopped by user", "توقف توسط کاربر"))
             self._finish()
             return
 
@@ -1798,8 +2927,12 @@ class App(ctk.CTk):
         self.set_progress_value(1.0)
         counts = self._get_counts_snapshot()
         self.set_status(
-            f"Completed: Total {counts['total_count']} | Alive {counts['phase1_alive']} | "
-            f"Healthy {counts['phase2_healthy']}"
+            _bi(
+                f"Completed: Total {counts['total_count']} | Alive {counts['phase1_alive']} | "
+                f"Healthy {counts['phase2_healthy']}",
+                f"تکمیل: کل {counts['total_count']} | زنده {counts['phase1_alive']} | "
+                f"سالم {counts['phase2_healthy']}",
+            )
         )
         self.show_success_summary(counts["total_count"], counts["phase2_healthy"])
         self._finish()
@@ -1808,6 +2941,13 @@ class App(ctk.CTk):
         item_id = rows[config["id"]]
         if self.stop_event.is_set():
             return {"passed": False, "cancelled": True}
+        if not self.stop_event.is_set():
+            self.ui_queue.put(
+                (
+                    "update_row",
+                    {"item_id": item_id, "status": _bi("Testing", "در حال تست")},
+                )
+            )
         self._increment_counter("phase1_tested")
         try:
             result = self.connectivity_test(
@@ -1826,7 +2966,7 @@ class App(ctk.CTk):
                             {
                                 "item_id": item_id,
                                 "ping": ping_value,
-                                "status": "Alive",
+                                "status": _bi("Alive", "زنده"),
                             },
                         )
                     )
@@ -1845,7 +2985,10 @@ class App(ctk.CTk):
                             {
                                 "item_id": item_id,
                                 "ping": "-",
-                                "status": f"Unstable ({reason})",
+                                "status": _bi(
+                                    f"Unstable ({reason})",
+                                    f"ناپایدار ({reason})",
+                                ),
                             },
                         )
                     )
@@ -1854,7 +2997,11 @@ class App(ctk.CTk):
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {"item_id": item_id, "ping": "-", "status": f"Dead ({reason})"},
+                        {
+                            "item_id": item_id,
+                            "ping": "-",
+                            "status": _bi(f"Dead ({reason})", f"مرده ({reason})"),
+                        },
                     )
                 )
         except Exception:
@@ -1862,7 +3009,11 @@ class App(ctk.CTk):
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {"item_id": item_id, "ping": "-", "status": "Dead (Error)"},
+                        {
+                            "item_id": item_id,
+                            "ping": "-",
+                            "status": _bi("Dead (Error)", "مرده (خطا)"),
+                        },
                     )
                 )
         return {"passed": False, "config": config}
@@ -1873,6 +3024,13 @@ class App(ctk.CTk):
         item_id = rows[config["id"]]
         if self.stop_event.is_set():
             return {"passed": False, "cancelled": True}
+        if not self.stop_event.is_set():
+            self.ui_queue.put(
+                (
+                    "update_row",
+                    {"item_id": item_id, "status": _bi("Testing", "در حال تست")},
+                )
+            )
         self._increment_counter("phase2_tested")
         ping_ms = result.get("ping_ms")
         try:
@@ -1915,7 +3073,7 @@ class App(ctk.CTk):
                                     "speed": speed_value,
                                     "location": location,
                                     "isp": isp,
-                                    "status": "Healthy",
+                                    "status": _bi("Healthy", "سالم"),
                                 },
                             )
                         )
@@ -1928,7 +3086,7 @@ class App(ctk.CTk):
                                 "item_id": item_id,
                                 "quality": quality,
                                 "speed": speed_value,
-                                "status": "Dead (Too slow)",
+                                "status": _bi("Dead (Too slow)", "مرده (خیلی کند)"),
                             },
                         )
                     )
@@ -1937,7 +3095,11 @@ class App(ctk.CTk):
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {"item_id": item_id, "speed": "-", "status": "Dead (Test failed)"},
+                        {
+                            "item_id": item_id,
+                            "speed": "-",
+                            "status": _bi("Dead (Test failed)", "مرده (تست ناموفق)"),
+                        },
                     )
                 )
         except Exception:
@@ -1945,7 +3107,11 @@ class App(ctk.CTk):
                 self.ui_queue.put(
                     (
                         "update_row",
-                        {"item_id": item_id, "speed": "-", "status": "Dead (Test failed)"},
+                        {
+                            "item_id": item_id,
+                            "speed": "-",
+                            "status": _bi("Dead (Test failed)", "مرده (تست ناموفق)"),
+                        },
                     )
                 )
         return {"passed": False, "config": config}
@@ -1967,11 +3133,11 @@ class App(ctk.CTk):
         item_id = selection[0]
         raw = self._get_row_config(item_id)
         if not raw:
-            self.set_status("No config available for this row.")
+            self.set_status(_bi("No config available for this row.", "کانفیگی برای این ردیف موجود نیست."))
             return
         self.clipboard_clear()
         self.clipboard_append(raw)
-        self.set_status("Config copied to clipboard.")
+        self.set_status(_bi("Config copied to clipboard.", "کانفیگ در کلیپ‌بورد کپی شد."))
 
     def copy_result(self):
         if self.output_is_placeholder:
@@ -1981,7 +3147,12 @@ class App(ctk.CTk):
             return
         self.clipboard_clear()
         self.clipboard_append(content)
-        self.set_status("Healthy subscription copied to clipboard.")
+        self.set_status(
+            _bi(
+                "Healthy subscription copied to clipboard.",
+                "اشتراک سالم در کلیپ‌بورد کپی شد.",
+            )
+        )
 
     def save_result(self):
         if self.output_is_placeholder:
@@ -1990,18 +3161,27 @@ class App(ctk.CTk):
         if not content:
             return
         file_path = filedialog.asksaveasfilename(
-            defaultextension=".txt", filetypes=[("Text Files", "*.txt")]
+            defaultextension=".txt",
+            filetypes=[(_bi("Text Files", "فایل‌های متنی"), "*.txt")],
         )
         if not file_path:
             return
         try:
             with open(file_path, "w", encoding="utf-8") as handle:
                 handle.write(content)
-                if self.output_mode.get() == "Plain List" and content:
+                if self.output_mode_key == OUTPUT_MODE_PLAIN and content:
                     handle.write("\n")
-            self.set_status("Saved successfully.")
+            self.set_status(_bi("Saved successfully.", "با موفقیت ذخیره شد."))
         except OSError as exc:
-            self.ui_queue.put(("error", f"Failed to save file: {exc}"))
+            self.ui_queue.put(
+                (
+                    "error",
+                    _bi(
+                        f"Failed to save file: {exc}",
+                        f"ذخیره فایل ناموفق بود: {exc}",
+                    ),
+                )
+            )
 
     def _finish(self):
         self.stop_event.clear()
@@ -2013,58 +3193,110 @@ class App(ctk.CTk):
 class AboutWindow(ctk.CTkToplevel):
     def __init__(self, parent):
         super().__init__(parent)
-        self.title("SubCleaner - About")
+        self.title(_bi("SubCleaner - About", "ساب‌کلینر - درباره"))
         self.geometry("450x550")
         self.grab_set()
+
+        self.font_title = ctk.CTkFont(family=_ui_font_family(), size=16, weight="bold")
+        self.font_body = ctk.CTkFont(family=_ui_font_family(), size=12, weight="normal")
 
         self._build_ui()
 
     def _build_ui(self):
         header = ctk.CTkLabel(
-            self, text=f"SubCleaner v{APP_VERSION}", font=ctk.CTkFont(size=16)
+            self,
+            text=_bi(f"SubCleaner v{APP_VERSION}", f"ساب‌کلینر نسخه {APP_VERSION}"),
+            font=self.font_title,
         )
         header.pack(anchor="w", padx=16, pady=(16, 8))
 
-        description = ctk.CTkLabel(
+        info_block = ctk.CTkLabel(
             self,
-            text="The ultimate tool to clean, test, and optimize your V2Ray subscriptions.",
-            wraplength=410,
-            justify="left",
-        )
-        description.pack(anchor="w", padx=16, pady=(0, 12))
-
-        info_frame = ctk.CTkFrame(self)
-        info_frame.pack(fill="x", padx=16, pady=(0, 12))
-
-        self._add_info_row(info_frame, "App Version", f"v{APP_VERSION}", None)
-        self._add_info_row(
-            info_frame,
-            "Xray",
-            self._get_xray_info(),
-            None,
-            wraplength=260,
-        )
-        self._add_info_row(info_frame, "Developer", "Vidson Seraj", None)
-        self._add_info_row(info_frame, "Email", "vidson313@gmail.com", "mailto:vidson313@gmail.com")
-        self._add_info_row(info_frame, "Telegram", "@mhmd.seraj", "https://t.me/mhmd_seraj")
-        self._add_info_row(info_frame, "Instagram", "@mhmd.seraj", "https://instagram.com/mhmd.seraj")
-        self._add_info_row(info_frame, "GitHub", "vidson313", "https://github.com/vidson313")
-
-        transparency = ctk.CTkLabel(
-            self,
-            text=(
-                "Transparency: Tests use google.com/generate_204, "
-                "speed.cloudflare.com, and ip-api.com."
+            text=_bi(
+                """SubCleaner | Smart V2Ray Subscription Refiner
+Version: 1.0.0
+Developer: [your name or id]""",
+                """SubCleaner | ???????? ?????? ?????????? V2Ray
+????: 1.0.0
+???????????: [??? ?? ???? ???]""",
             ),
             wraplength=410,
             justify="left",
+            font=self.font_body,
+        )
+        info_block.pack(anchor="w", padx=16, pady=(0, 10))
+
+        about_title = ctk.CTkLabel(
+            self,
+            text=_bi("About this project:", "?????? ??? ?????:"),
+            font=self.font_title,
+        )
+        about_title.pack(anchor="w", padx=16, pady=(4, 4))
+
+        about_text = ctk.CTkLabel(
+            self,
+            text=_bi(
+                "SubCleaner is designed to optimize and intelligently manage V2Ray subscription links. "
+                "It helps users identify the most stable and fastest configs among many and build a personalized list.",
+                "????????? SubCleaner ?? ??? ?????????? ? ?????? ?????? ???????? ?????? ?????????? V2Ray ????? ??? ???. "
+                "??? ????? ?? ??????? ??? ?????? ?? ?? ???? ?????? ?? ?????????? ?????????? ? ????????? ???????? ?? ??????? ???? "
+                "? ???? ????????? ??? ??? ?? ??????.",
+            ),
+            wraplength=410,
+            justify="left",
+            font=self.font_body,
+        )
+        about_text.pack(anchor="w", padx=16, pady=(0, 10))
+
+        features_title = ctk.CTkLabel(
+            self,
+            text=_bi("Key features:", "?????????? ?????:"),
+            font=self.font_title,
+        )
+        features_title.pack(anchor="w", padx=16, pady=(4, 4))
+
+        features_text = ctk.CTkLabel(
+            self,
+            text=_bi(
+                """? Real speed & ping testing: accurate connectivity and download speed checks using the powerful Xray core.
+? Smart duplicate removal: detects and removes similar configs based on IP and Port to keep a clean list.
+? Service access detection: live checks for access to restricted platforms like YouTube and ChatGPT.
+? Quality-based filtering: set a minimum speed to automatically keep the best configs.
+? Standard output: export as Plain Text or Base64 for all clients.""",
+                """? ??? ???? ? ???? ?????: ????? ???? ????? ????? ? ???? ?????? ?? ??????? ?? ???? ??????? Xray.
+? ??? ?????? ?????????: ??????? ? ??? ?????????? ????? ?? ???? IP ? Port ???? ????? ????? ???? ? ?????.
+? ????? ?????? ????????? ???: ????? ??????? ?????? ?? ?????????? ?????? ????? YouTube ? ChatGPT.
+? ????? ?????? ?? ???? ?????: ????? ????? ????? ???? ???? ??????? ?????? ?????? ?????????.
+? ????? ?????????: ????? ????? ?? ???? ???? ??? (Plain Text) ?? ???? Base64 ???? ??????? ?? ???? ?????????.""",
+            ),
+            wraplength=410,
+            justify="left",
+            font=self.font_body,
+        )
+        features_text.pack(anchor="w", padx=16, pady=(0, 12))
+
+        transparency = ctk.CTkLabel(
+            self,
+            text=_bi(
+                "Transparency: Tests use google.com/generate_204, speed.cloudflare.com, and ip-api.com.",
+                "شفافیت: تست‌ها از google.com/generate_204 و speed.cloudflare.com و ip-api.com استفاده می‌کنند.",
+            ),
+            wraplength=410,
+            justify="left",
+            font=self.font_body,
         )
         transparency.pack(anchor="w", padx=16, pady=(4, 12))
 
-        donate_header = ctk.CTkLabel(self, text="Support / Donate", font=ctk.CTkFont(size=16))
+        donate_header = ctk.CTkLabel(
+            self, text=_bi("Support / Donate", "حمایت / دونیت"), font=self.font_title
+        )
         donate_header.pack(anchor="w", padx=16, pady=(8, 6))
 
-        donate_desc = ctk.CTkLabel(self, text="Support the project with crypto:")
+        donate_desc = ctk.CTkLabel(
+            self,
+            text=_bi("Support the project with crypto:", "حمایت از پروژه با رمزارز:"),
+            font=self.font_body,
+        )
         donate_desc.pack(anchor="w", padx=16, pady=(0, 8))
 
         donate_frame = ctk.CTkFrame(self)
@@ -2077,9 +3309,11 @@ class AboutWindow(ctk.CTkToplevel):
     def _add_info_row(self, parent, label, value, link, wraplength=None):
         row = ctk.CTkFrame(parent)
         row.pack(fill="x", padx=10, pady=6)
-        ctk.CTkLabel(row, text=f"{label}:", width=110, anchor="w").pack(side="left")
+        ctk.CTkLabel(
+            row, text=f"{label}:", width=110, anchor="w", font=self.font_body
+        ).pack(side="left")
         value_label = ctk.CTkLabel(
-            row, text=value, anchor="w", wraplength=wraplength or 0
+            row, text=value, anchor="w", wraplength=wraplength or 0, font=self.font_body
         )
         value_label.pack(side="left", padx=8, expand=True, fill="x")
         if link:
@@ -2088,13 +3322,13 @@ class AboutWindow(ctk.CTkToplevel):
 
     def _get_xray_info(self) -> str:
         if not os.path.exists(XRAY_PATH):
-            return "Not found"
+            return _bi("Not found", "یافت نشد")
         try:
             modified = time.strftime(
                 "%Y-%m-%d", time.localtime(os.path.getmtime(XRAY_PATH))
             )
         except OSError:
-            modified = "Unknown"
+            modified = _bi("Unknown", "نامشخص")
         try:
             hasher = hashlib.sha256()
             with open(XRAY_PATH, "rb") as handle:
@@ -2102,8 +3336,11 @@ class AboutWindow(ctk.CTkToplevel):
                     hasher.update(chunk)
             digest = hasher.hexdigest()
         except OSError:
-            digest = "Unavailable"
-        return f"Modified {modified}, SHA256 {digest}"
+            digest = _bi("Unavailable", "ناموجود")
+        return _bi(
+            f"Modified {modified}, SHA256 {digest}",
+            f"ویرایش {modified}، SHA256 {digest}",
+        )
 
     def _add_wallet_row(self, parent, coin, address):
         row = ctk.CTkFrame(parent)
@@ -2111,14 +3348,14 @@ class AboutWindow(ctk.CTkToplevel):
         ctk.CTkLabel(row, text=f"{coin}:", width=110, anchor="w").pack(side="left")
         addr_label = ctk.CTkLabel(row, text=address, anchor="w")
         addr_label.pack(side="left", padx=8, expand=True, fill="x")
-        copy_button = ctk.CTkButton(row, text="Copy", width=70)
+        copy_button = ctk.CTkButton(row, text=_bi("Copy", "کپی"), width=70)
         copy_button.pack(side="right", padx=6)
 
         def do_copy():
             self.clipboard_clear()
             self.clipboard_append(address)
-            copy_button.configure(text="Copied!")
-            self.after(1000, lambda: copy_button.configure(text="Copy"))
+            copy_button.configure(text=_bi("Copied!", "کپی شد!"))
+            self.after(1000, lambda: copy_button.configure(text=_bi("Copy", "کپی")))
 
         copy_button.configure(command=do_copy)
 
