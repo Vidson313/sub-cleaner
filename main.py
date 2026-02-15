@@ -11,13 +11,23 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import customtkinter as ctk
 import requests
+import socks
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
+
+try:
+    import qrcode
+    from PIL import Image, ImageTk
+except Exception:  # Pillow or qrcode may be missing; handled at runtime
+    qrcode = None
+    Image = None
+    ImageTk = None
 
 APP_VERSION = "1.0"
 XRAY_PATH = os.path.join(os.path.dirname(__file__), "xray.exe")
