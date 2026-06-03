@@ -48,7 +48,9 @@
     - [Advanced Mode](#advanced-mode)
   - [📁 Project Structure](#-project-structure)
   - [🛠️ Tech Stack](#️-tech-stack)
-  - [📦 Building the EXE](#-building-the-exe)
+  - [📦 Building the EXE \& Installer](#-building-the-exe--installer)
+    - [Option A: Automated Build (Recommended)](#option-a-automated-build-recommended)
+    - [Option B: Manual Build](#option-b-manual-build)
   - [🤝 Contributing](#-contributing)
   - [📄 License](#-license)
   - [💬 Contact](#-contact)
@@ -254,6 +256,8 @@ sub-cleaner/
 ├── main.py                  # Application entry point & full GUI logic
 ├── requirements.txt         # Python dependencies
 ├── SubCleaner.spec          # PyInstaller build spec
+├── installer.iss            # Inno Setup installer script
+├── build_installer.ps1      # Automated build pipeline (PyInstaller + Inno Setup)
 ├── LICENSE                  # Mozilla Public License 2.0
 ├── README.md                # This file
 ├── context.md               # Project design document
@@ -272,6 +276,8 @@ sub-cleaner/
 │
 │   ── Gitignored (generated locally) ──
 ├── build/                   # PyInstaller build artifacts (local only)
+├── dist/                    # PyInstaller output EXE (local only)
+├── installer_output/        # Inno Setup installer EXE (local only)
 └── .venv/                   # Python virtual environment (local only)
 ```
 
@@ -288,15 +294,47 @@ sub-cleaner/
 | **Core Engine** | Xray-core | Spawned via `subprocess.Popen` with `CREATE_NO_WINDOW` |
 | **Networking** | requests + PySocks | SOCKS5 proxy for all connectivity/speed tests |
 | **Concurrency** | threading + ThreadPoolExecutor | Non-blocking UI + controlled parallelism |
-| **Packaging** | PyInstaller | Single-file EXE with embedded `xray.exe`, `geoip.dat`, `geosite.dat` |
+| **Packaging** | PyInstaller + Inno Setup | Single-file EXE → professional Windows installer |
 | **Fonts** | Peyda (TFamily) | Bundled Persian fonts loaded via `gdi32.AddFontResourceExW` |
 | **License** | MPL 2.0 | See [`LICENSE`](LICENSE) |
 
 ---
 
-## 📦 Building the EXE
+## 📦 Building the EXE & Installer
 
-Use the included [`SubCleaner.spec`](SubCleaner.spec) file with PyInstaller:
+### Option A: Automated Build (Recommended)
+
+Use the included [`build_installer.ps1`](build_installer.ps1) PowerShell script to automate the entire pipeline:
+
+```powershell
+# Full build: PyInstaller + Inno Setup installer
+.\build_installer.ps1
+
+# Clean previous builds and rebuild
+.\build_installer.ps1 -Clean
+
+# Skip PyInstaller (if dist/SubCleaner.exe already exists)
+.\build_installer.ps1 -SkipPyInstaller
+
+# Only build the EXE (no installer)
+.\build_installer.ps1 -SkipInnoSetup
+```
+
+**Prerequisites for the automated build:**
+- **Inno Setup 6** — download from [jrsoftware.org](https://jrsoftware.org/isdl.php)
+- **PyInstaller** — `pip install pyinstaller`
+- **Xray-core files** — `xray.exe`, `geoip.dat`, `geosite.dat` in project root
+
+The script will:
+1. Verify all required files are present
+2. Activate the `.venv` virtual environment
+3. Run PyInstaller to create `dist/SubCleaner.exe`
+4. Run Inno Setup to create `installer_output/SubCleaner_Setup_1.0.exe`
+
+### Option B: Manual Build
+
+<details>
+<summary><strong>Build just the EXE (PyInstaller)</strong></summary>
 
 ```bash
 # Install PyInstaller
@@ -306,7 +344,34 @@ pip install pyinstaller
 pyinstaller SubCleaner.spec
 ```
 
-The spec file bundles `xray.exe`, `geoip.dat`, and `geosite.dat` into the executable and creates a windowless (`console=False`) single-file EXE.
+The [`SubCleaner.spec`](SubCleaner.spec) bundles `xray.exe`, `geoip.dat`, `geosite.dat`, and `FONTS/` into a single-file EXE with `console=False` (no terminal window).
+
+</details>
+
+<details>
+<summary><strong>Build the Windows Installer (Inno Setup)</strong></summary>
+
+1. Install [Inno Setup 6](https://jrsoftware.org/isdl.php)
+2. Make sure `dist/SubCleaner.exe` exists (run PyInstaller first)
+3. Compile the [`installer.iss`](installer.iss) script:
+
+```bash
+# Using Inno Setup Command Line Compiler
+"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+```
+
+Or open `installer.iss` in the Inno Setup GUI IDE and click **Build → Compile**.
+
+The installer will be output to `installer_output/SubCleaner_Setup_1.0.exe`.
+
+**What the installer includes:**
+- ✅ Start Menu & Desktop shortcuts
+- ✅ License agreement page (MPL 2.0)
+- ✅ Proper uninstaller with `%LOCALAPPDATA%\SubCleaner` cleanup
+- ✅ Windows 10+ compatibility check
+- ✅ English & Persian language support
+
+</details>
 
 > ⚠️ Make sure `xray.exe`, `geoip.dat`, and `geosite.dat` exist in the project root before building. Download them from [Xray-core Releases](https://github.com/XTLS/Xray-core/releases) if you haven't already.
 
@@ -351,3 +416,4 @@ This project is licensed under the **Mozilla Public License 2.0** — see the [`
 **If you find SubCleaner useful, consider supporting the developer ❤️**
 
 </div>
+

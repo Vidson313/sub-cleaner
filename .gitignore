@@ -12,13 +12,9 @@ __pycache__/
 *.so
 *.egg
 *.egg-info/
-dist/
 eggs/
 *.manifest
 *.spec.bak
-
-# ── PyCache ─────────────────────────────────────────────────────────────────
-__pycache__/
 
 # ── Virtual Environment ────────────────────────────────────────────────────
 .venv/
@@ -26,9 +22,10 @@ venv/
 ENV/
 env/
 
-# ── PyInstaller Build Artifacts ───────────────────────────────────────────
+# ── PyInstaller & Installer Build Artifacts ────────────────────────────────
 build/
 dist/
+installer_output/
 
 # ── Xray-Core Binaries (download separately) ──────────────────────────────
 # These are large binary files (>10 MB each). Users must download them

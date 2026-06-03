@@ -5,7 +5,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[('xray.exe', '.')],
-    datas=[('geoip.dat', '.'), ('geosite.dat', '.')],
+    datas=[('geoip.dat', '.'), ('geosite.dat', '.'), ('FONTS', 'FONTS')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

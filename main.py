@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 import json
 import os
+import sys
 import queue
 import socket
 import subprocess
@@ -30,7 +31,16 @@ except Exception:  # Pillow or qrcode may be missing; handled at runtime
     ImageTk = None
 
 APP_VERSION = "1.0"
-XRAY_PATH = os.path.join(os.path.dirname(__file__), "xray.exe")
+
+
+def _resource_path(relative: str) -> str:
+    """Return absolute path to a resource, working both in dev and PyInstaller."""
+    if hasattr(sys, "_MEIPASS"):
+        return os.path.join(sys._MEIPASS, relative)
+    return os.path.join(os.path.dirname(__file__), relative)
+
+
+XRAY_PATH = _resource_path("xray.exe")
 PING_URL = "http://www.google.com/generate_204"
 SPEED_URL = "http://speed.cloudflare.com/__down?bytes=5000000"
 IP_INFO_URL = "http://ip-api.com/json/?fields=status,country,countryCode,isp,message"
@@ -1103,7 +1113,7 @@ class App(ctk.CTk):
     def _load_persian_fonts(self):
         if getattr(self, "_persian_fonts_loaded", False):
             return
-        font_dir = os.path.join(os.path.dirname(__file__), "FONTS")
+        font_dir = _resource_path("FONTS")
         if os.path.isdir(font_dir):
             for name in ("Peyda-Regular.ttf", "Peyda-Medium.ttf", "Peyda-Bold.ttf"):
                 path = os.path.join(font_dir, name)
