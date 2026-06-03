@@ -86,17 +86,10 @@ Write-Host ""
 if (-not $SkipPyInstaller) {
     Write-Host "[3] Running PyInstaller..." -ForegroundColor Yellow
 
-    # Check if pyinstaller is available
-    $pyinstaller = Get-Command pyinstaller -ErrorAction SilentlyContinue
-    if (-not $pyinstaller) {
-        Write-Host "    ERROR: PyInstaller not found!" -ForegroundColor Red
-        Write-Host "    Install it: pip install pyinstaller" -ForegroundColor Red
-        exit 1
-    }
-
+    # Use python -m PyInstaller to avoid venv path issues
     Push-Location $ProjectRoot
     try {
-        pyinstaller SubCleaner.spec --noconfirm
+        python -m PyInstaller SubCleaner.spec --noconfirm
         Write-Host "    PyInstaller build complete." -ForegroundColor Green
     } finally {
         Pop-Location

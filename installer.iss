@@ -44,8 +44,6 @@ ArchitecturesInstallIn64BitMode = x64compatible
 
 ; ── Wizard Settings ──────────────────────────────────────────────────────
 WizardStyle            = modern
-WizardSizePercentX     = 100
-WizardSizePercentY     = 100
 
 ; ── Uninstall Settings ────────────────────────────────────────────────────
 UninstallDisplayName   = {#MyAppName} {#MyAppVersion}
@@ -62,7 +60,10 @@ RestartApplications    = no
 
 [Languages]
 Name: "english";  MessagesFile: "compiler:Default.isl"
-Name: "persian";  MessagesFile: "compiler:Languages\Farsi.isl" ; Requires Inno Setup 6+
+; Persian (Farsi) is not bundled with Inno Setup 6 — only English is available.
+; If you have a custom Farsi.isl, place it in the Inno Setup Languages folder
+; and uncomment the line below:
+; Name: "persian";  MessagesFile: "compiler:Languages\Farsi.isl"
 
 [Tasks]
 Name: "desktopicon";  Description: "{cm:CreateDesktopIcon}";  GroupDescription: "{cm:AdditionalIcons}"
