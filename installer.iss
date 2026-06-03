@@ -74,8 +74,8 @@ Name: "startmenuicon"; Description: "Create Start Menu shortcut"; GroupDescripti
 Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion promptifolder
 
 ; ── Helper Scripts ─────────────────────────────────────────────────────────
-Source: "xray_no_window.ps1";   DestDir: "{app}"; Flags: ignoreversion skipifabsent
-Source: "xray_no_window.vbs";   DestDir: "{app}"; Flags: ignoreversion skipifabsent
+Source: "xray_no_window.ps1";   DestDir: "{app}"; Flags: ignoreversion
+Source: "xray_no_window.vbs";   DestDir: "{app}"; Flags: ignoreversion
 
 ; NOTE: xray.exe, geoip.dat, geosite.dat, and FONTS are already embedded
 ; inside the PyInstaller onefile EXE, so they do NOT need separate installation.
