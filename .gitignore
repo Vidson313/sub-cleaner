@@ -1,0 +1,65 @@
+# =============================================================================
+# SubCleaner — Git Ignore Rules
+# =============================================================================
+# Prepared for GitHub upload — excludes build artifacts, binaries, sensitive
+# data, and environment files that should not be in the repository.
+# =============================================================================
+
+# ── Python ──────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+eggs/
+*.manifest
+*.spec.bak
+
+# ── PyCache ─────────────────────────────────────────────────────────────────
+__pycache__/
+
+# ── Virtual Environment ────────────────────────────────────────────────────
+.venv/
+venv/
+ENV/
+env/
+
+# ── PyInstaller Build Artifacts ───────────────────────────────────────────
+build/
+dist/
+
+# ── Xray-Core Binaries (download separately) ──────────────────────────────
+# These are large binary files (>10 MB each). Users must download them
+# separately from https://github.com/XTLS/Xray-core/releases
+xray.exe
+geoip.dat
+geosite.dat
+
+# ── Sensitive / User-Specific Data ─────────────────────────────────────────
+# Contains real VPN subscription configs — must NOT be uploaded to GitHub
+best_config.txt
+
+# ── IDE & Tool Directories ─────────────────────────────────────────────────
+.sixth/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── OS Generated Files ─────────────────────────────────────────────────────
+Thumbs.db
+Desktop.ini
+.DS_Store
+._*
+
+# ── Node.js (not relevant — this is a Python project) ──────────────────────
+node_modules/
+package-lock.json
+
+# ── Logs & Temp Files ──────────────────────────────────────────────────────
+*.log
+*.tmp
+*.bak
