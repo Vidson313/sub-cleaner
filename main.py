@@ -22,6 +22,22 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
+from sub_cleaner.core.parsers import (
+    _b64_decode,
+    parse_subscription,
+    parse_vmess,
+    parse_vless,
+    parse_trojan,
+    parse_ss,
+    rename_config,
+)
+from sub_cleaner.core.xray_builder import (
+    parse_outbound,
+    build_outbound,
+    build_stream_settings,
+    build_xray_config,
+)
+
 try:
     import qrcode
     from PIL import Image, ImageTk
@@ -91,12 +107,6 @@ def _settings_path() -> str:
     return os.path.join(base_dir, "SubCleaner", "settings.json")
 
 
-def _b64_decode(data: str) -> bytes:
-    data = data.strip()
-    padding = "=" * (-len(data) % 4)
-    return base64.urlsafe_b64decode(data + padding)
-
-
 def download_subscription(url: str) -> str:
     headers = {
         "User-Agent": (
@@ -127,381 +137,11 @@ def decode_subscription(text: str) -> str:
     return raw
 
 
-def parse_subscription(decoded_text: str) -> list[dict]:
-    lines = [line.strip() for line in decoded_text.splitlines() if line.strip()]
-    configs = []
-    for line in lines:
-        try:
-            if line.startswith("vmess://"):
-                parsed = parse_vmess(line)
-            elif line.startswith("vless://"):
-                parsed = parse_vless(line)
-            elif line.startswith("trojan://"):
-                parsed = parse_trojan(line)
-            elif line.startswith("ss://"):
-                parsed = parse_ss(line)
-            else:
-                parsed = None
-        except Exception:
-            parsed = None
-
-        if parsed:
-            parsed["raw"] = line
-            parsed["id"] = str(len(configs))
-            configs.append(parsed)
-    return configs
-
-
-def parse_vmess(raw: str) -> dict | None:
-    payload = raw[len("vmess://") :]
-    try:
-        decoded = _b64_decode(payload).decode("utf-8", errors="ignore")
-        obj = json.loads(decoded)
-    except Exception:
-        return None
-
-    name = obj.get("ps") or f"{obj.get('add')}:{obj.get('port')}"
-    return {
-        "type": "vmess",
-        "name": name,
-        "address": obj.get("add"),
-        "port": int(obj.get("port", 0)),
-        "id": obj.get("id"),
-        "aid": int(obj.get("aid") or 0),
-        "net": obj.get("net", "tcp"),
-        "host": obj.get("host"),
-        "path": obj.get("path"),
-        "tls": obj.get("tls"),
-        "sni": obj.get("sni") or obj.get("host"),
-        "serviceName": obj.get("serviceName"),
-    }
-
-
-def parse_vless(raw: str) -> dict | None:
-    parsed = urlparse(raw)
-    if not parsed.username or not parsed.hostname or not parsed.port:
-        return None
-
-    params = parse_qs(parsed.query)
-    name = unquote(parsed.fragment) or f"{parsed.hostname}:{parsed.port}"
-    return {
-        "type": "vless",
-        "name": name,
-        "address": parsed.hostname,
-        "port": int(parsed.port),
-        "id": parsed.username,
-        "encryption": _get_param(params, "encryption", "none"),
-        "flow": _get_param(params, "flow"),
-        "net": _get_param(params, "type", "tcp"),
-        "host": _get_param(params, "host"),
-        "path": _get_param(params, "path"),
-        "security": _get_param(params, "security"),
-        "sni": _get_param(params, "sni") or _get_param(params, "host"),
-        "serviceName": _get_param(params, "serviceName"),
-    }
-
-
-def parse_trojan(raw: str) -> dict | None:
-    parsed = urlparse(raw)
-    if not parsed.username or not parsed.hostname or not parsed.port:
-        return None
-
-    params = parse_qs(parsed.query)
-    name = unquote(parsed.fragment) or f"{parsed.hostname}:{parsed.port}"
-    return {
-        "type": "trojan",
-        "name": name,
-        "address": parsed.hostname,
-        "port": int(parsed.port),
-        "password": parsed.username,
-        "net": _get_param(params, "type", "tcp"),
-        "host": _get_param(params, "host"),
-        "path": _get_param(params, "path"),
-        "security": _get_param(params, "security", "tls"),
-        "sni": _get_param(params, "sni") or _get_param(params, "host"),
-        "serviceName": _get_param(params, "serviceName"),
-    }
-
-
-def parse_ss(raw: str) -> dict | None:
-    trimmed = raw[len("ss://") :]
-    name = ""
-    if "#" in trimmed:
-        trimmed, frag = trimmed.split("#", 1)
-        name = unquote(frag)
-
-    if "@" in trimmed:
-        userinfo, hostinfo = trimmed.split("@", 1)
-        if ":" not in userinfo:
-            try:
-                userinfo = _b64_decode(userinfo).decode("utf-8", errors="ignore")
-            except Exception:
-                return None
-        if ":" not in userinfo:
-            return None
-        method, password = userinfo.split(":", 1)
-        host, port = hostinfo.split(":", 1)
-    else:
-        try:
-            decoded = _b64_decode(trimmed).decode("utf-8", errors="ignore")
-        except Exception:
-            return None
-        if "@" not in decoded:
-            return None
-        userinfo, hostinfo = decoded.split("@", 1)
-        if ":" not in userinfo:
-            return None
-        method, password = userinfo.split(":", 1)
-        host, port = hostinfo.split(":", 1)
-
-    if not name:
-        name = f"{host}:{port}"
-
-    return {
-        "type": "ss",
-        "name": name,
-        "address": host,
-        "port": int(port),
-        "method": method,
-        "password": password,
-    }
-
-
 def _get_param(params: dict, key: str, default: str | None = None) -> str | None:
     values = params.get(key)
     if not values:
         return default
     return values[0]
-
-
-def parse_outbound(raw: str) -> dict | None:
-    parsed = urlparse(raw)
-    scheme = parsed.scheme
-    if scheme not in ("vless", "trojan"):
-        return None
-
-    if not parsed.username or not parsed.hostname or not parsed.port:
-        return None
-
-    params = parse_qs(parsed.query)
-
-    def _param(key: str, default: str | None = None) -> str | None:
-        value = params.get(key)
-        if not value:
-            return default
-        return value[0]
-
-    network = _param("type") or _param("net") or "tcp"
-    security = _param("security")
-    path = _param("path")
-    sni = _param("sni")
-    fingerprint = _param("fp")
-    host_header = _param("host")
-    service_name = _param("serviceName")
-    if network == "grpc" and not service_name:
-        service_name = path
-
-    stream_settings = {"network": network}
-    if security:
-        stream_settings["security"] = security
-        if security in ("tls", "reality"):
-            settings = {"serverName": sni or ""}
-            if fingerprint:
-                settings["fingerprint"] = fingerprint
-            if security == "tls":
-                stream_settings["tlsSettings"] = settings
-            else:
-                pbk = _param("pbk")
-                sid = _param("sid")
-                if pbk:
-                    settings["publicKey"] = pbk
-                if sid:
-                    settings["shortId"] = sid
-                stream_settings["realitySettings"] = settings
-
-    if network == "ws":
-        headers = {}
-        if host_header:
-            headers["Host"] = host_header
-        stream_settings["wsSettings"] = {
-            "path": path or "/",
-            "headers": headers,
-        }
-    elif network == "grpc":
-        stream_settings["grpcSettings"] = {"serviceName": service_name or ""}
-
-    if scheme == "vless":
-        user = {
-            "id": parsed.username,
-            "encryption": _param("encryption", "none"),
-        }
-        flow = _param("flow")
-        if flow:
-            user["flow"] = flow
-        outbound = {
-            "protocol": "vless",
-            "settings": {
-                "vnext": [
-                    {
-                        "address": parsed.hostname,
-                        "port": int(parsed.port),
-                        "users": [user],
-                    }
-                ]
-            },
-        }
-    else:
-        outbound = {
-            "protocol": "trojan",
-            "settings": {
-                "servers": [
-                    {
-                        "address": parsed.hostname,
-                        "port": int(parsed.port),
-                        "password": parsed.username,
-                    }
-                ]
-            },
-        }
-
-    outbound["streamSettings"] = stream_settings
-    return outbound
-
-
-def build_outbound(config: dict) -> dict | None:
-    protocol = config["type"]
-    if protocol == "vmess":
-        user = {
-            "id": config["id"],
-            "alterId": config["aid"],
-            "security": "auto",
-        }
-        outbound = {
-            "protocol": "vmess",
-            "settings": {
-                "vnext": [
-                    {
-                        "address": config["address"],
-                        "port": config["port"],
-                        "users": [user],
-                    }
-                ]
-            },
-        }
-        stream = build_stream_settings(config)
-        if stream:
-            outbound["streamSettings"] = stream
-        return outbound
-
-    if protocol == "vless":
-        if config.get("raw"):
-            parsed = parse_outbound(config["raw"])
-            if parsed:
-                return parsed
-        user = {
-            "id": config["id"],
-            "encryption": config.get("encryption", "none"),
-        }
-        if config.get("flow"):
-            user["flow"] = config["flow"]
-        outbound = {
-            "protocol": "vless",
-            "settings": {
-                "vnext": [
-                    {
-                        "address": config["address"],
-                        "port": config["port"],
-                        "users": [user],
-                    }
-                ]
-            },
-        }
-        stream = build_stream_settings(config)
-        if stream:
-            outbound["streamSettings"] = stream
-        return outbound
-
-    if protocol == "trojan":
-        if config.get("raw"):
-            parsed = parse_outbound(config["raw"])
-            if parsed:
-                return parsed
-        outbound = {
-            "protocol": "trojan",
-            "settings": {
-                "servers": [
-                    {
-                        "address": config["address"],
-                        "port": config["port"],
-                        "password": config["password"],
-                    }
-                ]
-            },
-        }
-        stream = build_stream_settings(config)
-        if stream:
-            outbound["streamSettings"] = stream
-        return outbound
-
-    if protocol == "ss":
-        return {
-            "protocol": "shadowsocks",
-            "settings": {
-                "servers": [
-                    {
-                        "address": config["address"],
-                        "port": config["port"],
-                        "method": config["method"],
-                        "password": config["password"],
-                    }
-                ]
-            },
-        }
-
-    return None
-
-
-def build_stream_settings(config: dict) -> dict | None:
-    network = config.get("net") or "tcp"
-    security = config.get("security") or config.get("tls")
-    stream = {"network": network}
-
-    if security:
-        stream["security"] = security
-        if security == "tls":
-            stream["tlsSettings"] = {"serverName": config.get("sni") or ""}
-        elif security == "reality":
-            stream["realitySettings"] = {"serverName": config.get("sni") or ""}
-
-    if network == "ws":
-        headers = {}
-        host = config.get("host")
-        if host:
-            headers["Host"] = host
-        stream["wsSettings"] = {
-            "path": config.get("path") or "/",
-            "headers": headers,
-        }
-    elif network == "grpc":
-        stream["grpcSettings"] = {"serviceName": config.get("serviceName") or ""}
-
-    return stream
-
-
-def build_xray_config(outbound: dict, local_port: int) -> dict:
-    return {
-        "log": {"loglevel": "warning"},
-        "inbounds": [
-            {
-                "port": local_port,
-                "listen": "127.0.0.1",
-                "protocol": "socks",
-                "settings": {"udp": True},
-            }
-        ],
-        "outbounds": [outbound],
-        "routing": {"domainStrategy": "AsIs"},
-    }
 
 
 def country_code_to_flag(country_code: str) -> str:
@@ -525,27 +165,6 @@ def get_ip_info(proxy_url: str, timeout: int = 5) -> dict:
         }
     except Exception:
         return {"countryCode": "", "country": "Unknown", "isp": "Unknown"}
-
-
-def rename_config(raw: str, new_name: str) -> str:
-    if raw.startswith("vmess://"):
-        payload = raw[len("vmess://") :]
-        try:
-            decoded = _b64_decode(payload).decode("utf-8", errors="ignore")
-            obj = json.loads(decoded)
-            obj["ps"] = new_name
-            encoded = base64.urlsafe_b64encode(
-                json.dumps(obj, ensure_ascii=True).encode("utf-8")
-            ).decode("utf-8")
-            return f"vmess://{encoded}"
-        except Exception:
-            return raw
-
-    try:
-        parsed = urlparse(raw)
-        return parsed._replace(fragment=quote(new_name, safe="")).geturl()
-    except Exception:
-        return raw
 
 
 class App(ctk.CTk):
