@@ -197,7 +197,9 @@ class App(ctk.CTk):
         )
         self.advanced_var = ctk.BooleanVar(value=bool(settings.get("advanced_mode", False)))
         self.min_speed_var = ctk.DoubleVar(value=float(settings.get("min_speed", 2.0)))
-        self.phase2_threads_var = ctk.IntVar(value=int(settings.get("phase2_threads", 1)))
+        self.phase2_threads_var = ctk.IntVar(
+            value=max(1, min(2, int(settings.get("phase2_threads", 1))))
+        )
         self.fail_policy_var = ctk.StringVar(value=settings.get("fail_policy", "Balanced"))
         self.keep_unstable_var = ctk.BooleanVar(value=bool(settings.get("keep_unstable", False)))
         self.paste_placeholder = _bi(
@@ -448,8 +450,8 @@ class App(ctk.CTk):
         self.phase2_slider = ctk.CTkSlider(
             self.advanced_frame,
             from_=1,
-            to=5,
-            number_of_steps=4,
+            to=2,
+            number_of_steps=1,
             variable=self.phase2_threads_var,
             command=self._update_phase2_label,
         )
@@ -1119,7 +1121,7 @@ class App(ctk.CTk):
         except ValueError:
             self._update_phase2_label()
             return
-        value = max(1, min(5, value))
+        value = max(1, min(2, value))
         self.phase2_threads_var.set(value)
         self._update_phase2_label()
 
@@ -1614,7 +1616,7 @@ class App(ctk.CTk):
         self._schedule_settings_save()
 
     def _update_phase2_label(self, value=None):
-        threads = int(round(self.phase2_threads_var.get()))
+        threads = max(1, min(2, int(round(self.phase2_threads_var.get()))))
         self.phase2_threads_var.set(threads)
         self.phase2_label.configure(
             text=_bi(
@@ -2324,7 +2326,7 @@ class App(ctk.CTk):
             self._finish()
             return
 
-        phase2_workers = max(1, int(self.phase2_threads_var.get()))
+        phase2_workers = max(1, min(2, int(self.phase2_threads_var.get())))
         base_port = 11800
         phase2_total = len(phase2_candidates)
         if phase2_total == 0:

@@ -5,7 +5,9 @@ import requests
 
 
 PING_URL = "http://www.google.com/generate_204"
-SPEED_URL = "http://speed.cloudflare.com/__down?bytes=5000000"
+SPEED_URL = "https://speed.cloudflare.com/__down?bytes=5000000"
+SPEED_FALLBACK_URL = "https://proof.ovh.net/files/10Mb.dat"
+SPEED_TEST_URLS = (SPEED_URL, SPEED_FALLBACK_URL)
 IP_INFO_URL = "http://ip-api.com/json/?fields=status,country,countryCode,isp,message"
 
 
@@ -172,10 +174,13 @@ def speed_and_geo_test(
         proxies = {"http": proxy_url, "https": proxy_url}
         warmup_kb = max(0, int(self.speed_warmup_kb))
         if warmup_kb > 0:
-            warmup_url = f"http://speed.cloudflare.com/__down?bytes={warmup_kb * 1024}"
+            warmup_url = f"https://speed.cloudflare.com/__down?bytes={warmup_kb * 1024}"
             try:
                 with requests.get(
-                    warmup_url, proxies=proxies, timeout=timeout, stream=True
+                    warmup_url,
+                    proxies=proxies,
+                    timeout=min(timeout, 5),
+                    stream=True,
                 ) as resp:
                     resp.raise_for_status()
                     for chunk in resp.iter_content(chunk_size=65536):
@@ -184,18 +189,34 @@ def speed_and_geo_test(
             except Exception:
                 if self.stop_event.is_set():
                     return None, None
-        start = time.time()
-        total_bytes = 0
-        with requests.get(
-            SPEED_URL, proxies=proxies, timeout=timeout, stream=True
-        ) as resp:
-            resp.raise_for_status()
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if time.time() - start > timeout:
-                    break
+        endpoint_timeout = min(timeout, 8)
+        last_error = None
+        for speed_url in SPEED_TEST_URLS:
+            start = time.time()
+            total_bytes = 0
+            try:
+                with requests.get(
+                    speed_url,
+                    proxies=proxies,
+                    timeout=endpoint_timeout,
+                    stream=True,
+                ) as resp:
+                    resp.raise_for_status()
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if time.time() - start > timeout:
+                            break
+                break
+            except requests.exceptions.RequestException as exc:
+                last_error = exc
+                if self.stop_event.is_set():
+                    return None, None
+        else:
+            raise last_error or requests.exceptions.RequestException(
+                "All speed test endpoints failed."
+            )
 
         elapsed = max(time.time() - start, 0.01)
         speed_mbps = total_bytes / 1024 / 1024 / elapsed

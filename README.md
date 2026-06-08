@@ -96,7 +96,8 @@ SubCleaner uses a **two-phase pipeline** to ensure stability and accuracy:
 
 > **Goal:** Measure actual download speed and filter slow configs.
 
-- Downloads a 5 MB chunk from `http://speed.cloudflare.com/__down?bytes=5000000`
+- Downloads through Cloudflare over HTTPS, with an OVH HTTPS fallback if the
+  primary endpoint is unavailable
 - **Low concurrency** (1–2 threads) — prevents false negatives from bandwidth saturation
 - **Medium timeout** (default: 10 seconds)
 - **Warmup phase** — optional initial small download to establish the connection
@@ -241,7 +242,7 @@ Click the **Settings** button (visible in Advanced mode) to configure:
 Toggle the **Advanced** switch to access:
 
 - **Minimum Speed** slider (0.05–20 MB/s) — configs below this threshold are discarded
-- **Speed Test Concurrency** slider (1–5) — number of parallel speed tests
+- **Speed Test Concurrency** slider (1–2) — number of parallel speed tests
 
 All settings are **persisted** across sessions in `%APPDATA%\SubCleaner\settings.json`.
 
